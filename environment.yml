@@ -1,0 +1,21 @@
+name: rfrdp
+channels:
+  - conda-forge
+  - defaults
+dependencies:
+  - python=3.12
+  - pip
+  - pip:
+      - numpy
+      - scipy
+      - pandas
+      - pillow
+      - pyyaml
+      - tqdm
+      - matplotlib
+      - pytest
+      - pycocotools
+      - albumentations
+      - torch
+      - torchvision
+      - transformers
