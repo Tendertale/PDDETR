@@ -35,7 +35,14 @@ conda run -n rfrdp python -m RLUpdate.src.prune_action_space --help
 
 # 测试
 conda run -n rfrdp python -m pytest -q
+
+# 开发机 smoke test；需要本机已有 COCO/Roboflow 数据集
+conda run -n rfrdp python -m RLUpdate.src.smoke \
+  --dataset-dir /home/ardeon/datasets/coco2017 \
+  --output-json /tmp/pmdetr_smoke.json
 ```
+
+开发机完成环境创建后，必须先通过 smoke test 和单元测试，再开始训练或修改模型结构。
 
 数据集和权重不随仓库提交。默认数据集为 COCO val2017，模型权重由命令行参数显式提供。
 

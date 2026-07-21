@@ -13,7 +13,9 @@ The smoke round validates local contracts only:
 
 from __future__ import annotations
 
+import argparse
 import json
+import sys
 from pathlib import Path
 from typing import Iterable
 
@@ -22,6 +24,12 @@ import torch
 from RLUpdate.src.action_spaces import DecoderDepthActionSpace, QueryBudgetActionSpace
 from RLUpdate.src.agents import IndependentDepthPPOAgent, IndependentRLController
 from RLUpdate.src.dpo_scorer import InferenceQuerySelector, QueryDPOScorer
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SRC_DIR = REPO_ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
 from rfdetr.models.lwdetr import select_query_embeddings
 
 LOG_CONTRACT_FIELDS = [
@@ -205,3 +213,24 @@ def run_smoke_round(
         output_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
 
     return report
+
+
+def main() -> None:
+    """提供开发机可直接执行的本地 smoke 检查入口。"""
+    parser = argparse.ArgumentParser(description="运行 RLUpdate 本地契约 smoke test。")
+    parser.add_argument("--dataset-dir", required=True)
+    parser.add_argument("--dataset-file", default="auto", choices=["auto", "coco", "roboflow"])
+    parser.add_argument("--batch-size", type=int, default=2)
+    parser.add_argument("--output-json", default=None)
+    args = parser.parse_args()
+    report = run_smoke_round(
+        dataset_dir=args.dataset_dir,
+        output_json=args.output_json,
+        dataset_file=args.dataset_file,
+        batch_size=args.batch_size,
+    )
+    print(json.dumps(report, indent=2, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()
