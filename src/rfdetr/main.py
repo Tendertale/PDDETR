@@ -889,13 +889,6 @@ def get_args_parser():
     # * Transformer
     parser.add_argument("--dec_layers", default=3, type=int, help="Number of decoding layers in the transformer")
     parser.add_argument(
-        "--decoder_depth_candidates",
-        default=None,
-        type=int,
-        nargs="+",
-        help="Candidate decoder depths for dynamic execution.",
-    )
-    parser.add_argument(
         "--dim_feedforward",
         default=2048,
         type=int,
@@ -911,25 +904,6 @@ def get_args_parser():
         "--ca_nheads", default=8, type=int, help="Number of attention heads inside the transformer's cross-attentions"
     )
     parser.add_argument("--num_queries", default=300, type=int, help="Number of query slots")
-    parser.add_argument(
-        "--query_budget_candidates",
-        default=None,
-        type=int,
-        nargs="+",
-        help="Candidate query budgets for dynamic execution.",
-    )
-    parser.add_argument(
-        "--query_selection_strategy",
-        default="prefix",
-        choices=["prefix", "detector_ranking", "proposal_topk"],
-        help="Query identity selection strategy for dynamic query budgets.",
-    )
-    parser.add_argument("--query_speed_prior", action="store_true", help="Enable query speed prior scoring.")
-    parser.add_argument("--query_speed_score_coef", default=0.0, type=float)
-    parser.add_argument("--query_advantage_weight", default=1.0, type=float)
-    parser.add_argument("--query_dpo_beta", default=0.1, type=float)
-    parser.add_argument("--enable_dynamic_execution", action="store_true")
-    parser.add_argument("--enable_invalid_query_mask", action="store_true")
     parser.add_argument("--group_detr", default=13, type=int, help="Number of groups to speed up detr training")
     parser.add_argument("--two_stage", action="store_true")
     parser.add_argument("--projector_scale", default="P4", type=str, nargs="+", choices=("P3", "P4", "P5", "P6"))
@@ -1095,20 +1069,11 @@ def populate_args(
     force_no_pretrain=False,
     # Transformer parameters
     dec_layers=3,
-    decoder_depth_candidates=None,
     dim_feedforward=2048,
     hidden_dim=256,
     sa_nheads=8,
     ca_nheads=8,
     num_queries=300,
-    query_budget_candidates=None,
-    query_selection_strategy="prefix",
-    query_speed_prior=False,
-    query_speed_score_coef=0.0,
-    query_advantage_weight=1.0,
-    query_dpo_beta=0.1,
-    enable_dynamic_execution=False,
-    enable_invalid_query_mask=False,
     group_detr=13,
     two_stage=False,
     projector_scale="P4",
@@ -1215,20 +1180,11 @@ def populate_args(
         backbone_lora=backbone_lora,
         force_no_pretrain=force_no_pretrain,
         dec_layers=dec_layers,
-        decoder_depth_candidates=decoder_depth_candidates,
         dim_feedforward=dim_feedforward,
         hidden_dim=hidden_dim,
         sa_nheads=sa_nheads,
         ca_nheads=ca_nheads,
         num_queries=num_queries,
-        query_budget_candidates=query_budget_candidates,
-        query_selection_strategy=query_selection_strategy,
-        query_speed_prior=query_speed_prior,
-        query_speed_score_coef=query_speed_score_coef,
-        query_advantage_weight=query_advantage_weight,
-        query_dpo_beta=query_dpo_beta,
-        enable_dynamic_execution=enable_dynamic_execution,
-        enable_invalid_query_mask=enable_invalid_query_mask,
         group_detr=group_detr,
         two_stage=two_stage,
         projector_scale=projector_scale,

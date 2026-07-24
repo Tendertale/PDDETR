@@ -1,9 +1,4 @@
-"""POMT-style one-time quality calibration for RF-DETR actions.
-
-对每个固定 (depth, query) 动作跑一次 COCO evaluation，输出 action_id 对应的
-COCOeval bbox 原生 stats。该 CSV 可作为 calibration_utility.py 的
---quality-csv 输入。
-"""
+"""Server-side full-validation quality calibration for fixed decoder pairs."""
 
 from __future__ import annotations
 
@@ -14,7 +9,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable, Mapping
 
 import torch
 from torch.utils.data import DataLoader, SequentialSampler
@@ -25,7 +20,7 @@ def _resolve_repo_root() -> Path:
     for candidate in current.parents:
         if (candidate / "RLUpdate").is_dir() and (candidate / "src" / "rfdetr").is_dir():
             return candidate
-    raise RuntimeError(f"Could not resolve VibeRDP repo root from {current}")
+    raise RuntimeError(f"Could not resolve PMDETR repo root from {current}")
 
 
 REPO_ROOT = _resolve_repo_root()
@@ -35,47 +30,23 @@ if str(SRC_DIR) not in sys.path:
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from RLUpdate.src.calibrate import FixedActionController, _parse_int_list
-from RLUpdate.src.eval import _detect_dataset_file, _resolve_num_classes
-from RLUpdate.src.modeling import build_model_wrapper, get_default_detector_pth
+from RLUpdate.catalog.models import (
+    CALIBRATION_TABLE_SCHEMA_VERSION,
+    CalibrationIdentity,
+    PairKey,
+    QualityMetrics,
+    QualityTable,
+)
+from RLUpdate.catalog.provenance import sha256_canonical_payload, sha256_file
+from RLUpdate.catalog.serialization import load_quality_table, save_quality_table
+from RLUpdate.progress_reporting import BatchProgressReporter
+from RLUpdate.src.calibrate import _parse_int_list
+from RLUpdate.src.modeling import build_model_wrapper
 from rfdetr.datasets import build_dataset, get_coco_api_from_dataset
-from rfdetr.datasets.coco_eval import CocoEvaluator
 from rfdetr.engine import autocast, get_autocast_args
 from rfdetr.models import build_criterion_and_postprocessors
+from rfdetr.models.decoder_execution import DecoderExecution
 from rfdetr.util import misc as utils
-
-
-def _resolve_path(path: str | Path) -> Path:
-    return Path(path).expanduser().resolve()
-
-
-def _resolve_query_candidates(
-    explicit_candidates: list[int] | None,
-    *,
-    max_queries: int,
-    grid_start: int | None,
-    grid_end: int | None,
-    grid_stride: int,
-) -> list[int]:
-    """按 POMT token grid 风格解析 query budget 网格。"""
-    if explicit_candidates is not None:
-        candidates = [int(value) for value in explicit_candidates]
-    else:
-        start = int(max_queries if grid_start is None else grid_start)
-        end = int(1 if grid_end is None else grid_end)
-        stride = int(grid_stride)
-        if stride <= 0:
-            raise ValueError("--query-grid-stride must be positive")
-        if start >= end:
-            candidates = list(range(start, end - 1, -stride))
-        else:
-            candidates = list(range(start, end + 1, stride))
-    if not candidates:
-        raise ValueError("query candidate grid is empty")
-    invalid = [value for value in candidates if value <= 0 or value > int(max_queries)]
-    if invalid:
-        raise ValueError(f"query candidates must be in [1, {max_queries}], got {invalid[:10]}")
-    return candidates
 
 
 COCO_BBOX_STAT_NAMES = [
@@ -94,23 +65,157 @@ COCO_BBOX_STAT_NAMES = [
 ]
 
 
+def _resolve_path(path: str | Path) -> Path:
+    return Path(path).expanduser().resolve()
+
+
+def _detect_dataset_file(dataset_dir: Path, dataset_file: str) -> str:
+    if dataset_file != "auto":
+        return dataset_file
+    if (dataset_dir / "annotations").is_dir():
+        return "coco"
+    raise ValueError(f"could not detect a COCO dataset under {dataset_dir}")
+
+
+def _resolve_num_classes(dataset_file: str) -> int:
+    if dataset_file != "coco":
+        raise ValueError(f"formal quality calibration does not support {dataset_file!r}")
+    return 90
+
+
+def _resolve_query_candidates(
+    explicit_candidates: list[int] | None,
+    *,
+    max_queries: int,
+    grid_start: int | None,
+    grid_end: int | None,
+    grid_stride: int,
+) -> list[int]:
+    if explicit_candidates is not None:
+        candidates = [int(value) for value in explicit_candidates]
+    else:
+        start = int(max_queries if grid_start is None else grid_start)
+        end = int(1 if grid_end is None else grid_end)
+        if grid_stride <= 0:
+            raise ValueError("--query-grid-stride must be positive")
+        candidates = (
+            list(range(start, end - 1, -grid_stride))
+            if start >= end
+            else list(range(start, end + 1, grid_stride))
+        )
+    if not candidates:
+        raise ValueError("query candidate grid is empty")
+    invalid = [value for value in candidates if value <= 0 or value > max_queries]
+    if invalid:
+        raise ValueError(
+            f"query candidates must be in [1, {max_queries}], got {invalid[:10]}"
+        )
+    if len(set(candidates)) != len(candidates):
+        raise ValueError("query candidate grid contains duplicate values")
+    return candidates
+
+
 def _extract_coco_bbox_stats(stats: dict[str, Any]) -> dict[str, float]:
-    """只导出 pycocotools COCOeval bbox 原生 12 项，不混入自定义检测指标。"""
     bbox_stats = stats.get("coco_eval_bbox", [])
     if len(bbox_stats) < len(COCO_BBOX_STAT_NAMES):
         raise ValueError(
-            f"COCOeval bbox stats incomplete: expected {len(COCO_BBOX_STAT_NAMES)}, got {len(bbox_stats)}"
+            "COCOeval bbox stats incomplete: "
+            f"expected {len(COCO_BBOX_STAT_NAMES)}, got {len(bbox_stats)}"
         )
-    return {name: float(bbox_stats[idx]) for idx, name in enumerate(COCO_BBOX_STAT_NAMES)}
+    return {name: float(bbox_stats[index]) for index, name in enumerate(COCO_BBOX_STAT_NAMES)}
 
 
-def _configure_eval_args(wrapper, dataset_file: str, dataset_dir: Path, device: torch.device, args: argparse.Namespace):
+def _require_exact_pair_grid(
+    pairs: Mapping[PairKey, object], expected_pairs: Iterable[PairKey]
+) -> None:
+    expected = tuple(expected_pairs)
+    if not expected:
+        raise ValueError("expected Pair grid must not be empty")
+    if len(set(expected)) != len(expected):
+        raise ValueError("expected Pair grid contains duplicate PairKey values")
+    actual_keys = set(pairs)
+    expected_keys = set(expected)
+    missing = sorted(expected_keys - actual_keys)
+    unexpected = sorted(actual_keys - expected_keys)
+    if missing or unexpected:
+        raise ValueError(
+            "Pair grid is incomplete: "
+            f"missing={[pair.pair_id for pair in missing]}, "
+            f"unexpected={[pair.pair_id for pair in unexpected]}"
+        )
+
+
+def build_quality_table(
+    *,
+    model_size: str,
+    base_detector_pth: str | Path,
+    precision: str,
+    input_resolution: int,
+    dataset_name: str,
+    dataset_split: str,
+    dataset_protocol: Mapping[str, object],
+    postprocess: Mapping[str, object],
+    num_images: int,
+    rows: Iterable[Mapping[str, object]],
+    expected_pairs: Iterable[PairKey],
+) -> QualityTable:
+    """将服务器端完整 Pair 精度扫描转换为可复用的严格精度标定表。
+
+    精度只需针对同一模型、权重、数据集和评估协议测量一次；随后各目标设备只补
+    充自己的延迟表，避免硬件差异污染精度基线。
+    """
+
+    if dataset_protocol.get("batch_size") != 1:
+        raise ValueError("formal quality calibration requires batch_size=1")
+    pairs: dict[PairKey, QualityMetrics] = {}
+    for index, row in enumerate(rows):
+        try:
+            key = PairKey(depth=row["depth"], query=row["query"])
+            metrics = QualityMetrics(
+                ap=row["ap"],
+                ap50=row["ap50"],
+                ap75=row["ap75"],
+            )
+        except (KeyError, TypeError, ValueError) as error:
+            raise ValueError(f"invalid quality row at index {index}") from error
+        if key in pairs:
+            raise ValueError(f"QualityTable contains duplicate PairKey: {key.pair_id}")
+        pairs[key] = metrics
+    _require_exact_pair_grid(pairs, expected_pairs)
+    identity = CalibrationIdentity(
+        model_size=model_size,
+        detector_artifact_hash=sha256_file(base_detector_pth),
+        precision=precision,
+        quantization_profile_hash=None,
+        input_resolution=input_resolution,
+    )
+    return QualityTable(
+        schema_version=CALIBRATION_TABLE_SCHEMA_VERSION,
+        identity=identity,
+        dataset_name=dataset_name,
+        dataset_split=dataset_split,
+        dataset_protocol_hash=sha256_canonical_payload(dataset_protocol),
+        postprocess_hash=sha256_canonical_payload(postprocess),
+        num_images=num_images,
+        pairs=pairs,
+        # save_quality_table replaces this construction marker with the canonical hash.
+        table_hash="unsealed",
+    )
+
+
+def _configure_eval_args(
+    wrapper,
+    dataset_file: str,
+    dataset_dir: Path,
+    device: torch.device,
+    args: argparse.Namespace,
+):
     model_args = wrapper.model.args
     model_args.dataset_file = dataset_file
     model_args.dataset_dir = str(dataset_dir)
     model_args.coco_path = str(dataset_dir)
     model_args.device = str(device)
-    model_args.batch_size = args.batch_size
+    model_args.batch_size = 1
     model_args.num_workers = args.num_workers
     model_args.square_resize_div_64 = args.square_resize_div_64
     model_args.eval_max_dets = args.eval_max_dets
@@ -125,7 +230,7 @@ def _build_quality_loader(model_args, resolution: int) -> tuple[DataLoader, Any,
     base_ds = get_coco_api_from_dataset(dataset_val)
     loader = DataLoader(
         dataset_val,
-        batch_size=model_args.batch_size,
+        batch_size=1,
         sampler=SequentialSampler(dataset_val),
         drop_last=False,
         collate_fn=utils.collate_fn,
@@ -141,7 +246,6 @@ def _ensure_can_write(path: Path, overwrite: bool) -> None:
 
 
 def _float_model_outputs(value: Any) -> Any:
-    """FP16 eval 后仅将浮点输出恢复为 FP32，保留 mask/index dtype。"""
     if torch.is_tensor(value):
         return value.float() if value.is_floating_point() else value
     if isinstance(value, dict):
@@ -162,10 +266,14 @@ def _evaluate_quality(
     base_ds: Any,
     device: torch.device,
     model_args: argparse.Namespace,
+    execution: DecoderExecution,
     label: str,
     num_images: int,
-) -> tuple[dict[str, Any], CocoEvaluator]:
-    """执行单个独立动作，跳过 loss 并保留官方 COCOeval bbox 口径。"""
+) -> tuple[dict[str, Any], Any]:
+    """Run one full validation pass for one explicit detector pair."""
+
+    from rfdetr.datasets.coco_eval import CocoEvaluator
+
     model.eval()
     if model_args.fp16_eval:
         model.half()
@@ -174,57 +282,67 @@ def _evaluate_quality(
     processed_images = 0
     started_at = time.monotonic()
     total_batches = len(data_loader)
+    reporter = BatchProgressReporter(label, print_freq=int(model_args.print_freq), device=device)
+    reporter.start_epoch(1, 1, total_batches)
 
     for batch_index, (samples, targets) in enumerate(data_loader, start=1):
+        batch_started_at, data_time = reporter.begin_batch()
         samples = samples.to(device)
+        if int(samples.tensors.shape[0]) != 1:
+            raise ValueError(
+                f"formal quality calibration requires batch_size=1, got {samples.tensors.shape[0]}"
+            )
         if model_args.fp16_eval:
             samples.tensors = samples.tensors.half()
-
         with autocast(**get_autocast_args(model_args)):
-            outputs = model(samples)
+            outputs = model(samples, decoder_execution=execution)
         if model_args.fp16_eval:
             outputs = _float_model_outputs(outputs)
-
         orig_target_sizes = torch.stack([target["orig_size"] for target in targets], dim=0).to(device)
-        results_all = postprocess(outputs, orig_target_sizes)
-        all_predictions.update({
-            target["image_id"].item(): {
-                key: value.detach().cpu() if torch.is_tensor(value) else value
-                for key, value in output.items()
+        results = postprocess(outputs, orig_target_sizes)
+        all_predictions.update(
+            {
+                target["image_id"].item(): {
+                    key: value.detach().cpu() if torch.is_tensor(value) else value
+                    for key, value in output.items()
+                }
+                for target, output in zip(targets, results)
             }
-            for target, output in zip(targets, results_all)
-        })
+        )
         processed_images += len(targets)
-
-        if (
-            batch_index == 1
-            or batch_index % max(1, int(model_args.print_freq)) == 0
-            or batch_index == total_batches
-        ):
-            elapsed = time.monotonic() - started_at
-            print(
-                f"[eval] {label} batch={batch_index}/{total_batches} "
-                f"images={processed_images}/{num_images} elapsed={elapsed:.1f}s",
-                flush=True,
-            )
+        reporter.finish_batch(
+            step=batch_index,
+            started_at=batch_started_at,
+            data_time=data_time,
+            dynamic={"depth": execution.depth, "queries": execution.query},
+            extra={"phase": "quality-calibration", "images": f"{processed_images}/{num_images}"},
+        )
 
     if processed_images != num_images:
         raise ValueError(
-            f"Evaluation image count mismatch: expected {num_images}, got {processed_images}"
+            f"evaluation image count mismatch: expected {num_images}, got {processed_images}"
         )
-    print(f"[eval] {label} phase=cocoeval predictions={len(all_predictions)}", flush=True)
     coco_evaluator.update(all_predictions)
     coco_evaluator.synchronize_between_processes()
     coco_evaluator.accumulate()
     coco_evaluator.summarize()
     stats = {"coco_eval_bbox": coco_evaluator.coco_eval["bbox"].stats.tolist()}
+    metrics = _extract_coco_bbox_stats(stats)
+    reporter.log_summary(
+        f"Quality calibration {label} summary",
+        {
+            "images": processed_images,
+            "AP": f"{metrics['ap']:.4f}",
+            "AP50": f"{metrics['ap50']:.4f}",
+            "AP75": f"{metrics['ap75']:.4f}",
+            "elapsed": f"{time.monotonic() - started_at:.1f}s",
+        },
+    )
     return stats, coco_evaluator
 
 
 class _StatusHeartbeat:
-    """长时间 COCOeval 期间定时打印状态，避免终端长时间无输出。"""
-
-    def __init__(self, label: str, interval_sec: float):
+    def __init__(self, label: str, interval_sec: float) -> None:
         self.label = label
         self.interval_sec = float(interval_sec)
         self.started_at = 0.0
@@ -236,12 +354,14 @@ class _StatusHeartbeat:
         if self.interval_sec <= 0:
             return self
 
-        def _run() -> None:
+        def emit() -> None:
             while not self._stop.wait(self.interval_sec):
-                elapsed = time.monotonic() - self.started_at
-                print(f"[status] {self.label} running elapsed={elapsed:.1f}s", flush=True)
+                print(
+                    f"[status] {self.label} running elapsed={time.monotonic() - self.started_at:.1f}s",
+                    flush=True,
+                )
 
-        self._thread = threading.Thread(target=_run, daemon=True)
+        self._thread = threading.Thread(target=emit, daemon=True)
         self._thread.start()
         return self
 
@@ -249,37 +369,43 @@ class _StatusHeartbeat:
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=1.0)
-        elapsed = time.monotonic() - self.started_at
         state = "failed" if exc_type is not None else "done"
-        print(f"[status] {self.label} {state} elapsed={elapsed:.1f}s", flush=True)
+        print(
+            f"[status] {self.label} {state} elapsed={time.monotonic() - self.started_at:.1f}s",
+            flush=True,
+        )
 
 
 def run_quality_calibration(args: argparse.Namespace) -> dict[str, Any]:
+    """遍历全部候选 ``(D,Q)``，在服务器评估协议下生成精度工件。
+
+    此处故意不测设备延迟，以保持质量标定与设备部署标定的职责边界清晰。
+    """
+    if args.batch_size != 1:
+        raise ValueError(f"formal quality calibration requires batch_size=1, got {args.batch_size}")
     dataset_dir = _resolve_path(args.dataset_dir)
     if not dataset_dir.exists():
-        raise FileNotFoundError(f"Dataset not found: {dataset_dir}")
-
+        raise FileNotFoundError(f"dataset not found: {dataset_dir}")
+    base_detector = _resolve_path(args.base_detector_pth)
+    sha256_file(base_detector)
     output_csv = _resolve_path(args.output_csv)
+    output_table = _resolve_path(args.output_table)
     _ensure_can_write(output_csv, args.overwrite)
-    output_json = _resolve_path(args.output_json) if args.output_json is not None else None
-    if output_json is not None:
-        _ensure_can_write(output_json, args.overwrite)
+    _ensure_can_write(output_table, args.overwrite)
     output_csv.parent.mkdir(parents=True, exist_ok=True)
 
     dataset_file = _detect_dataset_file(dataset_dir, args.dataset_file)
     if dataset_file != "coco":
         raise ValueError(
-            f"quality calibration for final action selection requires COCO val2017, got dataset_file={dataset_file!r}"
+            "formal quality calibration requires COCO val2017, "
+            f"got dataset_file={dataset_file!r}"
         )
-    num_classes = _resolve_num_classes(dataset_file, dataset_dir)
+    num_classes = _resolve_num_classes(dataset_file)
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
-    base_detector_pth = args.base_detector_pth or get_default_detector_pth(args.model_size)
-    explicit_query_candidates = args.query_candidates is not None
-
     wrapper = build_model_wrapper(
         args.model_size,
         num_classes=num_classes,
-        pretrain_weights=base_detector_pth,
+        pretrain_weights=str(base_detector),
         device=str(device),
         dec_layers=args.dec_layers,
     )
@@ -292,123 +418,121 @@ def run_quality_calibration(args: argparse.Namespace) -> dict[str, Any]:
         grid_stride=args.query_grid_stride,
     )
     model_args = _configure_eval_args(wrapper, dataset_file, dataset_dir, device, args)
-    data_loader_val, base_ds, num_images = _build_quality_loader(
-        model_args,
-        wrapper.model.resolution,
-    )
+    data_loader, base_ds, num_images = _build_quality_loader(model_args, wrapper.model.resolution)
     if num_images != 5000:
-        raise ValueError(f"Expected full COCO val2017 with 5000 images, got {num_images}")
+        raise ValueError(f"expected full COCO val2017 with 5000 images, got {num_images}")
     _, postprocess = build_criterion_and_postprocessors(model_args)
+    model = wrapper.model.model.to(device).eval()
 
-    model = wrapper.model.model.to(device)
-    model.eval()
-
+    expected_pairs = tuple(
+        PairKey(depth, query)
+        for depth in args.depth_candidates
+        for query in query_candidates
+    )
     fieldnames = [
         "model_size",
-        "device",
+        "precision",
         "depth",
         "query",
-        "action_key",
+        "pair_id",
         *COCO_BBOX_STAT_NAMES,
         "num_images",
         "eval_scope",
     ]
-
     rows: list[dict[str, Any]] = []
-    total_points = len(args.depth_candidates) * len(query_candidates)
-    point_index = 0
-    run_started_at = time.monotonic()
-    try:
-        with output_csv.open("w", encoding="utf-8", newline="") as handle:
-            writer = csv.DictWriter(handle, fieldnames=fieldnames)
-            writer.writeheader()
+    with output_csv.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+        writer.writeheader()
+        for index, pair in enumerate(expected_pairs, start=1):
+            label = f"model={args.model_size} pair={pair.pair_id} point={index}/{len(expected_pairs)}"
+            print(f"[start] {label}", flush=True)
+            execution = DecoderExecution(depth=pair.depth, query=pair.query)
+            with _StatusHeartbeat(label, args.status_interval_sec):
+                stats, _ = _evaluate_quality(
+                    model=model,
+                    postprocess=postprocess,
+                    data_loader=data_loader,
+                    base_ds=base_ds,
+                    device=device,
+                    model_args=model_args,
+                    execution=execution,
+                    label=label,
+                    num_images=num_images,
+                )
+            metrics = _extract_coco_bbox_stats(stats)
+            row = {
+                "model_size": args.model_size,
+                "precision": "fp16" if args.fp16_eval else "fp32",
+                "depth": pair.depth,
+                "query": pair.query,
+                "pair_id": pair.pair_id,
+                **metrics,
+                "num_images": num_images,
+                "eval_scope": "full_val",
+            }
+            rows.append(row)
+            writer.writerow(row)
             handle.flush()
-            for depth in args.depth_candidates:
-                for query in query_candidates:
-                    point_index += 1
-                    action_key = f"{depth}_{query}"
-                    label = (
-                        f"model={args.model_size} action=({depth},{query}) "
-                        f"point={point_index}/{total_points} images={num_images}"
-                    )
-                    elapsed_total = time.monotonic() - run_started_at
-                    print(f"[start] {label} total_elapsed={elapsed_total:.1f}s", flush=True)
-                    model.set_rl_agent(FixedActionController(depth, query).to(device))
-                    with _StatusHeartbeat(label, args.status_interval_sec):
-                        stats, _ = _evaluate_quality(
-                            model=model,
-                            postprocess=postprocess,
-                            data_loader=data_loader_val,
-                            base_ds=base_ds,
-                            device=device,
-                            model_args=model_args,
-                            label=label,
-                            num_images=num_images,
-                        )
-                    bbox_metrics = _extract_coco_bbox_stats(stats)
-                    row = {
-                        "model_size": args.model_size,
-                        "device": str(device),
-                        "depth": int(depth),
-                        "query": int(query),
-                        "action_key": action_key,
-                        **bbox_metrics,
-                        "num_images": int(num_images),
-                        "eval_scope": "full_val",
-                    }
-                    rows.append(row)
-                    writer.writerow(row)
-                    handle.flush()
-                    elapsed_total = time.monotonic() - run_started_at
-                    print(
-                        f"[done] {label} ap={row['ap']:.6f} ap50={row['ap50']:.6f} ap75={row['ap75']:.6f} "
-                        f"total_elapsed={elapsed_total:.1f}s",
-                        flush=True,
-                    )
-    finally:
-        model.set_rl_agent(None)
 
-    report = {
-        "model_size": args.model_size,
-        "base_detector_pth": str(base_detector_pth),
+    dataset_protocol = {
         "dataset_file": dataset_file,
-        "dataset_dir": str(dataset_dir),
-        "device": str(device),
-        "dec_layers": int(args.dec_layers),
-        "depth_candidates": list(args.depth_candidates),
-        "query_candidates": list(query_candidates),
-        "query_grid": {
-            "style": "explicit" if explicit_query_candidates else "pomt_range",
-            "start": query_candidates[0],
-            "end": query_candidates[-1],
-            "stride": int(args.query_grid_stride),
-        },
-        "num_images": int(num_images),
-        "eval_scope": "full_val",
-        "benchmark_protocol": {
-            "independent_action_forward": True,
-            "dataset_passes": int(total_points),
-            "persistent_data_loader_workers": bool(args.num_workers > 0),
-            "criterion_enabled": False,
-            "inference_mode": True,
-            "coco_evaluator": "pycocotools_bbox_native",
-            "coco_update_calls_per_action": 1,
-        },
-        "output_csv": str(output_csv),
-        "rows": rows,
+        "dataset_split": "val2017",
+        "batch_size": 1,
+        "num_images": num_images,
+        "sampler": "sequential",
+        "criterion_enabled": False,
+        "inference_mode": True,
     }
-    if output_json is not None:
-        output_json.parent.mkdir(parents=True, exist_ok=True)
-        output_json.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
-        report["output_json"] = str(output_json)
-    print(json.dumps({k: v for k, v in report.items() if k != "rows"}, indent=2, ensure_ascii=False))
+    postprocess_config = {
+        "implementation": "rfdetr.models.PostProcess",
+        "eval_max_dets": int(args.eval_max_dets),
+        "num_select": int(getattr(model_args, "num_select", max_queries)),
+    }
+    table = build_quality_table(
+        model_size=args.model_size,
+        base_detector_pth=base_detector,
+        precision="fp16" if args.fp16_eval else "fp32",
+        input_resolution=int(wrapper.model.resolution),
+        dataset_name="coco",
+        dataset_split="val2017",
+        dataset_protocol=dataset_protocol,
+        postprocess=postprocess_config,
+        num_images=num_images,
+        rows=rows,
+        expected_pairs=expected_pairs,
+    )
+    saved = save_quality_table(table, output_table)
+    sealed = load_quality_table(saved)
+    report = {
+        "output_csv": str(output_csv),
+        "output_table": str(saved),
+        "table_hash": sealed.table_hash,
+        "detector_artifact_hash": sealed.identity.detector_artifact_hash,
+        "precision": sealed.identity.precision,
+        "pair_count": len(sealed.pairs),
+        "num_images": sealed.num_images,
+    }
+    print(json.dumps(report, indent=2, ensure_ascii=False))
     return report
 
 
+def _parse_batch_size_one(value: str) -> int:
+    try:
+        batch_size = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("batch size must be an integer") from error
+    if batch_size != 1:
+        raise argparse.ArgumentTypeError("formal quality calibration requires batch_size=1")
+    return batch_size
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Calibrate RF-DETR fixed-action quality once.")
+    """构建服务器精度扫描入口的命令行参数。"""
+    parser = argparse.ArgumentParser(
+        description="Calibrate RF-DETR fixed-pair quality on full COCO val2017."
+    )
     parser.add_argument("--model-size", type=str, default="medium")
-    parser.add_argument("--base-detector-pth", type=str, default=None)
+    parser.add_argument("--base-detector-pth", type=str, required=True)
     parser.add_argument("--dataset-dir", type=str, required=True)
     parser.add_argument("--dataset-file", type=str, default="coco")
     parser.add_argument("--depth-candidates", type=_parse_int_list, default=[1, 2, 3, 4])
@@ -418,7 +542,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--query-grid-stride", type=int, default=1)
     parser.add_argument("--dec-layers", type=int, default=4)
     parser.add_argument("--device", type=str, default="cuda")
-    parser.add_argument("--batch-size", type=int, default=1)
+    parser.add_argument("--batch-size", type=_parse_batch_size_one, default=1)
     parser.add_argument("--num-workers", type=int, default=2)
     parser.add_argument("--eval-max-dets", type=int, default=100)
     parser.add_argument("--fp16-eval", action="store_true")
@@ -429,12 +553,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--progress-bar", action="store_true")
     parser.add_argument("--status-interval-sec", type=float, default=10.0)
     parser.add_argument("--output-csv", type=str, required=True)
-    parser.add_argument("--output-json", type=str, default=None)
+    parser.add_argument("--output-table", type=str, required=True)
     parser.add_argument("--overwrite", action="store_true")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
+    """执行精度标定命令并输出可供多设备复用的质量表。"""
     args = build_parser().parse_args(argv)
     run_quality_calibration(args)
     return 0

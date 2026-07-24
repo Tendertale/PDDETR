@@ -1,63 +1,8 @@
 {
-  "train": {
-    "mode": "depth_ppo"
-  },
-  "model": {
-    "size": "medium",
-    "base_detector_pth": "rf-detr-medium.pth"
-  },
-  "dataset": {
-    "file": "coco",
-    "dir": null
-  },
-  "depth": {
-    "candidates": [1, 2, 3, 4],
-    "epochs": 20,
-    "rollout_steps": 64,
-    "minibatch_size": 16,
-    "learning_rate": 0.0003,
-    "accuracy_coef": 0.1,
-    "speed_coef": 1.35,
-    "complexity_coef": 0.55,
-    "complexity_loss_coef": 0.5,
-    "collapse_penalty_coef": 0.1,
-    "complexity_bypass_threshold": null,
-    "ccm_hidden_channels": null,
-    "use_state_spatial_encoder": false,
-    "enable_latency_reward": false
-  },
-  "query": {
-    "candidates": [128, 192, 256, 300],
-    "epochs": 20,
-    "learning_rate": 0.0003,
-    "dpo_beta": 0.1,
-    "accuracy_coef": 1.0,
-    "speed_coef": 0.3,
-    "pair_construction": "dominance",
-    "images_per_epoch": 500
-  },
-  "adapt": {
-    "epochs": 10,
-    "batch_size": 1,
-    "grad_accum_steps": 1,
-    "learning_rate": 0.0001,
-    "num_workers": 4,
-    "run_test": false
-  },
-  "ccm_pretrain": {
-    "batch_size": 16,
-    "epochs": 50,
-    "learning_rate": 0.001,
-    "weight_decay": 0.0001,
-    "train_batches": null,
-    "val_batches": 200,
-    "swap_test_interval": 5
-  },
-  "runtime": {
-    "device": "cuda",
-    "output_dir": "outputs",
-    "num_workers": 4,
-    "seed": 42,
-    "dry_run": false
-  }
+  "train": {"mode": "tier_ppo"},
+  "model": {"size": "medium"},
+  "dataset": {"file": "coco", "dir": null},
+  "tier_ppo": {"catalog_paths": [], "routes": ["accuracy", "balanced", "latency"], "epochs": 20, "rollout_steps": 64, "minibatch_size": 16, "learning_rate": 0.0003, "quality_temperature": 0.1, "image_quality_tolerance": 0.05, "quality_penalty_coef": 2.0, "complexity_loss_coef": 0.5, "collapse_penalty_coef": 0.1, "entropy_coef": 0.01, "margin_threshold": 0.15, "complexity_bypass_threshold": null, "ccm_variant": "baseline", "ccm_hidden_channels": null, "complexity_input_source": "flatten_token", "use_ccm": true, "use_state_spatial_encoder": false, "training_precision": "fp32"},
+  "ccm_pretrain": {"batch_size": 16, "epochs": 50, "learning_rate": 0.001, "weight_decay": 0.0001, "train_batches": null, "val_batches": 200, "swap_test_interval": 5},
+  "runtime": {"device": "cuda", "output_dir": "outputs", "num_workers": 4, "seed": 42, "dry_run": false}
 }

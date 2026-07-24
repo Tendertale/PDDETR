@@ -28,8 +28,8 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from RLUpdate.src.runtime_masks import resolve_executed_queries
 from rfdetr.models.backbone import build_backbone
+from rfdetr.models.decoder_execution import DecoderExecution
 from rfdetr.models.matcher import build_matcher
 from rfdetr.models.segmentation_head import (
     SegmentationHead,
@@ -47,44 +47,6 @@ from rfdetr.util.misc import (
     is_dist_avail_and_initialized,
     nested_tensor_from_tensor_list,
 )
-
-
-def select_query_embeddings(
-    refpoint_embed_weight,
-    query_feat_weight,
-    run_queries=None,
-    query_selection_strategy="prefix",
-):
-    """Select query embeddings for a dynamic query budget.
-
-    The current implementation intentionally supports only the legacy-compatible
-    prefix strategy. Ranking-based identity selection needs detector or proposal
-    scores that are not available in this repository yet.
-    """
-    if query_selection_strategy != "prefix":
-        raise NotImplementedError(
-            "query_selection_strategy currently supports only 'prefix'; "
-            f"got {query_selection_strategy!r}"
-        )
-
-    if run_queries is None:
-        return refpoint_embed_weight, query_feat_weight, None, None
-
-    run_queries = torch.as_tensor(run_queries, device=refpoint_embed_weight.device, dtype=torch.long).flatten()
-    if run_queries.numel() == 0:
-        raise ValueError("run_queries must contain at least one budget value")
-
-    num_queries = refpoint_embed_weight.shape[0]
-    if torch.any(run_queries <= 0) or torch.any(run_queries > num_queries):
-        raise ValueError(f"run_queries values must be in [1, {num_queries}], got {run_queries.tolist()}")
-
-    max_queries = int(run_queries.max().item())
-    selected_refpoints = refpoint_embed_weight[:max_queries].unsqueeze(0).expand(run_queries.numel(), -1, -1).clone()
-    selected_query_feats = query_feat_weight[:max_queries].unsqueeze(0).expand(run_queries.numel(), -1, -1).clone()
-    query_positions = torch.arange(max_queries, device=refpoint_embed_weight.device).unsqueeze(0)
-    valid_query_mask = query_positions < run_queries.unsqueeze(1)
-    return selected_refpoints, selected_query_feats, valid_query_mask, run_queries
-
 
 class LWDETR(nn.Module):
     """This is the Group DETR v3 module that performs object detection"""
@@ -175,77 +137,6 @@ class LWDETR(nn.Module):
                 enc_out_class_embed.bias.data = enc_out_class_embed.bias.data.repeat(num_repeats)
                 enc_out_class_embed.bias.data = enc_out_class_embed.bias.data[:num_classes]
 
-    def _pad_layer_outputs(self, outputs, target_layers):
-        if outputs.shape[0] >= target_layers:
-            return outputs
-        pad_repeat = (target_layers - outputs.shape[0],) + (1,) * (outputs.dim() - 1)
-        pad = outputs[-1:].repeat(pad_repeat)
-        return torch.cat([outputs, pad], dim=0)
-
-    def _dispatch_transformer_by_depth(
-        self,
-        srcs,
-        masks,
-        poss,
-        refpoint_embed_weight,
-        query_feat_weight,
-        executed_layers,
-    ):
-        """按 depth 分组调用 transformer，并将结果恢复成原始 batch 顺序。"""
-
-        target_layers = int(executed_layers.max().item())
-        batch_size = int(executed_layers.numel())
-        unique_depths = torch.unique(executed_layers, sorted=True)
-
-        per_sample_hs = [None] * batch_size
-        per_sample_ref = [None] * batch_size
-        per_sample_hs_enc = None
-        per_sample_ref_enc = None
-
-        for depth in unique_depths.tolist():
-            group_indices = torch.nonzero(executed_layers == depth, as_tuple=False).flatten()
-            group_srcs = [src.index_select(0, group_indices) for src in srcs]
-            group_masks = [mask.index_select(0, group_indices) for mask in masks] if masks is not None else None
-            group_poss = [pos.index_select(0, group_indices) for pos in poss]
-
-            group_hs, group_ref, group_hs_enc, group_ref_enc = self.transformer(
-                group_srcs,
-                group_masks,
-                group_poss,
-                refpoint_embed_weight,
-                query_feat_weight,
-                run_layers=depth,
-            )
-
-            if group_hs is None:
-                raise RuntimeError("Grouped transformer dispatch requires decoder outputs")
-
-            group_hs = self._pad_layer_outputs(group_hs, target_layers)
-            group_ref = self._pad_layer_outputs(group_ref, target_layers)
-            group_hs_samples = group_hs.unbind(dim=1)
-            group_ref_samples = group_ref.unbind(dim=1)
-            group_batch_indices = group_indices.detach().cpu().tolist()
-
-            if group_hs_enc is not None:
-                if per_sample_hs_enc is None:
-                    per_sample_hs_enc = [None] * batch_size
-                    per_sample_ref_enc = [None] * batch_size
-                group_hs_enc_samples = group_hs_enc.unbind(dim=0)
-                group_ref_enc_samples = group_ref_enc.unbind(dim=0)
-
-            for local_idx, batch_idx in enumerate(group_batch_indices):
-                per_sample_hs[batch_idx] = group_hs_samples[local_idx]
-                per_sample_ref[batch_idx] = group_ref_samples[local_idx]
-                if group_hs_enc is not None:
-                    per_sample_hs_enc[batch_idx] = group_hs_enc_samples[local_idx]
-                    per_sample_ref_enc[batch_idx] = group_ref_enc_samples[local_idx]
-
-        hs = torch.stack(per_sample_hs, dim=1)
-        ref_unsigmoid = torch.stack(per_sample_ref, dim=1)
-        hs_enc = torch.stack(per_sample_hs_enc, dim=0) if per_sample_hs_enc is not None else None
-        ref_enc = torch.stack(per_sample_ref_enc, dim=0) if per_sample_ref_enc is not None else None
-        return hs, ref_unsigmoid, hs_enc, ref_enc
-
     def export(self):
         self._export = True
         self._forward_origin = self.forward
@@ -254,7 +145,12 @@ class LWDETR(nn.Module):
             if hasattr(m, "export") and isinstance(m.export, Callable) and hasattr(m, "_export") and not m._export:
                 m.export()
 
-    def forward(self, samples: NestedTensor, targets=None):
+    def forward(
+        self,
+        samples: NestedTensor,
+        targets=None,
+        decoder_execution: DecoderExecution | None = None,
+    ):
         """The forward expects a NestedTensor, which consists of:
            - samples.tensor: batched images, of shape [batch_size x 3 x H x W]
            - samples.mask: a binary mask of shape [batch_size x H x W], containing 1 on padded pixels
@@ -271,29 +167,35 @@ class LWDETR(nn.Module):
         """
         if isinstance(samples, (list, torch.Tensor)):
             samples = nested_tensor_from_tensor_list(samples)
-        features, poss = self.backbone(samples)
+        pair_controller = getattr(self, "pair_controller", None)
+        if (decoder_execution is not None or pair_controller is not None) and int(samples.tensors.shape[0]) != 1:
+            raise ValueError(
+                "calibrated Pair decoder execution requires batch_size=1, "
+                f"got {samples.tensors.shape[0]}"
+            )
 
-        run_layers = None
-        valid_query_mask = None
-        executed_layers = None
-        executed_queries = None
-        rl_meta = {}
+        features, poss = self.backbone(samples)
         srcs = []
         masks = []
-        for l, feat in enumerate(features):
+        for feat in features:
             src, mask = feat.decompose()
             srcs.append(src)
             masks.append(mask)
             assert mask is not None
-        if getattr(self, "rl_agent", None) is not None:
-            # 统一使用送入 decoder 的第一层 projector/P4 特征作为 policy state。
+
+        active_execution = decoder_execution
+        routing_meta = None
+        if active_execution is None and pair_controller is not None:
+            # 控制器只接收检测器特征；路由不接触 targets，才能保证评估和部署不会
+            # 通过同一前向缝隙泄漏监督信息。
             top_feature = srcs[0].detach()
-            complexity_input_source = str(getattr(self.rl_agent, "complexity_input_source", "flatten_token")).strip().lower()
-            if not bool(getattr(self.rl_agent, "uses_complexity", True)):
+            complexity_input_source = str(
+                getattr(pair_controller, "complexity_input_source", "flatten_token")
+            ).strip().lower()
+            if not bool(getattr(pair_controller, "uses_complexity", True)):
                 complexity_spatial_shapes = None
                 complexity_input = None
             elif complexity_input_source == "projector_p4":
-                # 直接使用送进 decoder 的第一层 projector 特征图，避免 flatten/recover 额外路径。
                 complexity_input = top_feature
                 complexity_spatial_shapes = None
             else:
@@ -301,96 +203,69 @@ class LWDETR(nn.Module):
                 complexity_token_count = int(complexity_spatial_shapes[0].prod().item())
                 complexity_input = complexity_memory[:, :complexity_token_count, :].detach()
                 complexity_spatial_shapes = complexity_spatial_shapes[:1].detach()
-            max_decoder_layers = int(getattr(self.transformer, "dec_layers", 1))
-            # Align eval-time routing with Stage B detector adaptation:
-            # when an RL controller is attached, both training and eval use the
-            # learned action distribution instead of collapsing to greedy argmax.
-            action_output = self.rl_agent.get_action(
+            max_decoder_depth = int(getattr(self.transformer, "dec_layers", 1))
+            action_output = pair_controller.get_action(
                 top_feature,
-                deterministic=not self.training,
-                max_layers=max_decoder_layers,
-                temperature=1.0 if not self.training else float(getattr(self.rl_agent, "sampling_temperature", 1.0)),
+                deterministic=not pair_controller.training,
+                max_depth=max_decoder_depth,
+                temperature=float(getattr(pair_controller, "sampling_temperature", 1.0)),
                 complexity_input=complexity_input,
                 complexity_spatial_shapes=complexity_spatial_shapes,
-                targets=targets,
             )
+            if not isinstance(action_output, tuple) or len(action_output) != 4:
+                raise ValueError("pair_controller.get_action must return action, log_prob, value, entropy")
             action_dict, log_prob, value, entropy = action_output
-            action_dict["complexity_input_source"] = complexity_input_source
-            if "num_layers" in action_dict:
-                executed_layers = action_dict["num_layers"].reshape(-1).to(device=top_feature.device, dtype=torch.long)
-                executed_layers = executed_layers.clamp(min=1, max=max_decoder_layers)
-            else:
-                executed_layers = torch.full(
-                    (top_feature.shape[0],),
-                    max_decoder_layers,
-                    device=top_feature.device,
-                    dtype=torch.long,
-                )
-            run_layers = int(executed_layers.max().item())
-
-            executed_queries, valid_query_mask = resolve_executed_queries(
-                action_dict,
-                batch_size=top_feature.shape[0],
-                num_queries=int(self.num_queries),
-                device=top_feature.device,
-                group_detr=int(self.group_detr) if self.training else 1,
+            if not isinstance(action_dict, dict):
+                raise ValueError("pair_controller action must be a dictionary")
+            if "depth" not in action_dict or "query" not in action_dict:
+                raise ValueError("pair_controller must return both depth and query")
+            selected_depth = torch.as_tensor(
+                action_dict["depth"], device=top_feature.device, dtype=torch.long
+            ).reshape(-1)
+            selected_query = torch.as_tensor(
+                action_dict["query"], device=top_feature.device, dtype=torch.long
+            ).reshape(-1)
+            if selected_depth.numel() != 1 or selected_query.numel() != 1:
+                raise ValueError("pair_controller must return one depth and one query for batch_size=1")
+            active_execution = DecoderExecution(
+                depth=int(selected_depth.item()),
+                query=int(selected_query.item()),
             )
-            rl_meta = {
+            routing_meta = {
                 "action_dict": action_dict,
                 "log_prob": log_prob,
                 "value": value,
                 "entropy": entropy,
-                "executed_layers": executed_layers.detach(),
                 "state_feature": top_feature.detach(),
                 "complexity_input": complexity_input,
                 "complexity_spatial_shapes": complexity_spatial_shapes,
                 "complexity_input_source": complexity_input_source,
                 "complexity_aux_loss": action_dict.get("complexity_aux_loss"),
             }
-            if executed_queries is not None:
-                rl_meta["executed_queries"] = executed_queries.detach()
 
-        if self.training:
+        if active_execution is not None:
+            active_execution.validate(
+                max_depth=int(getattr(self.transformer, "dec_layers", 0)),
+                max_query=int(self.num_queries),
+                batch_size=int(samples.tensors.shape[0]),
+            )
+            run_layers = active_execution.depth
+            refpoint_embed_weight = self.refpoint_embed.weight[: active_execution.query]
+            query_feat_weight = self.query_feat.weight[: active_execution.query]
+        elif self.training:
+            run_layers = None
             refpoint_embed_weight = self.refpoint_embed.weight
             query_feat_weight = self.query_feat.weight
         else:
-            # only use one group in inference
+            run_layers = None
             refpoint_embed_weight = self.refpoint_embed.weight[: self.num_queries]
             query_feat_weight = self.query_feat.weight[: self.num_queries]
-        if executed_queries is not None:
-            selected_queries = int(executed_queries.max().item())
-            selected_queries *= self.group_detr if self.training else 1
-            refpoint_embed_weight = refpoint_embed_weight[:selected_queries]
-            query_feat_weight = query_feat_weight[:selected_queries]
 
         if self.segmentation_head is not None:
             seg_head_fwd = self.segmentation_head.sparse_forward if self.training else self.segmentation_head.forward
-
-        use_dispatch = (
-            executed_layers is not None
-            and executed_layers.numel() > 1
-            and torch.unique(executed_layers).numel() > 1
+        hs, ref_unsigmoid, hs_enc, ref_enc = self.transformer(
+            srcs, masks, poss, refpoint_embed_weight, query_feat_weight, run_layers=run_layers
         )
-
-        if use_dispatch and not self.training and getattr(self, '_force_uniform_depth_in_eval', False):
-            mode_depth = torch.mode(executed_layers).values
-            executed_layers = torch.full_like(executed_layers, mode_depth)
-            run_layers = int(mode_depth.item())
-            use_dispatch = False
-
-        if use_dispatch:
-            hs, ref_unsigmoid, hs_enc, ref_enc = self._dispatch_transformer_by_depth(
-                srcs,
-                masks,
-                poss,
-                refpoint_embed_weight,
-                query_feat_weight,
-                executed_layers,
-            )
-        else:
-            hs, ref_unsigmoid, hs_enc, ref_enc = self.transformer(
-                srcs, masks, poss, refpoint_embed_weight, query_feat_weight, run_layers=run_layers
-            )
 
         if hs is not None:
             if self.bbox_reparam:
@@ -413,14 +288,19 @@ class LWDETR(nn.Module):
                 out["aux_outputs"] = self._set_aux_loss(
                     outputs_class, outputs_coord, outputs_masks if self.segmentation_head is not None else None
                 )
-            if executed_layers is not None:
-                out["executed_layers"] = executed_layers.detach()
-                layer_positions = torch.arange(outputs_class.shape[0] - 1, device=executed_layers.device).unsqueeze(0)
-                out["valid_layer_mask"] = layer_positions < executed_layers.unsqueeze(1)
-                out["rl_meta"] = rl_meta
-            if valid_query_mask is not None:
-                out["valid_query_mask"] = valid_query_mask
-                out["executed_queries"] = executed_queries.detach()
+            if active_execution is not None:
+                out["executed_depth"] = torch.tensor(
+                    active_execution.depth,
+                    dtype=torch.long,
+                    device=outputs_class.device,
+                )
+                out["executed_query"] = torch.tensor(
+                    active_execution.query,
+                    dtype=torch.long,
+                    device=outputs_class.device,
+                )
+            if routing_meta is not None:
+                out["routing_meta"] = routing_meta
 
         if self.two_stage:
             group_detr = self.group_detr if self.training else 1
@@ -453,9 +333,13 @@ class LWDETR(nn.Module):
 
         return out
 
-    def set_rl_agent(self, agent):
-        """Attach or remove the inference-time RL agent."""
-        self.rl_agent = agent
+    def set_pair_controller(self, controller):
+        """挂载或移除负责解析一个已标定 Pair 的外部控制器。
+
+        控制器属于运行时编排层，不属于检测器结构；显式注入使测试能够替换它，也能
+        防止路由逻辑与 DETR 主干、权重格式发生隐式耦合。
+        """
+        self.pair_controller = controller
 
     def forward_export(self, tensors):
         srcs, _, poss = self.backbone(tensors)
@@ -1098,7 +982,7 @@ class PostProcess(nn.Module):
 
         prob = out_logits.sigmoid()
         flattened_prob = prob.view(out_logits.shape[0], -1)
-        # 动态 query budget 可能使候选总数小于 num_select；低 Q 时只能选择实际存在的候选。
+        # A fixed calibrated Pair can expose fewer query-class candidates than num_select.
         runtime_num_select = min(int(self.num_select), int(flattened_prob.shape[1]))
         if runtime_num_select <= 0:
             raise ValueError("PostProcess requires at least one query-class candidate")

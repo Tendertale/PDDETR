@@ -73,15 +73,6 @@ class ModelConfig(BaseConfig):
     segmentation_head: bool = False
     mask_downsample_ratio: int = 4
     license: str = "Apache-2.0"
-    query_budget_candidates: Optional[List[int]] = None
-    decoder_depth_candidates: Optional[List[int]] = None
-    query_selection_strategy: Literal["prefix", "detector_ranking", "proposal_topk"] = "prefix"
-    query_speed_prior: bool = False
-    query_speed_score_coef: float = 0.0
-    query_advantage_weight: float = 1.0
-    query_dpo_beta: float = 0.1
-    enable_dynamic_execution: bool = False
-    enable_invalid_query_mask: bool = False
 
     @field_validator("pretrain_weights", mode="after")
     @classmethod
@@ -93,31 +84,6 @@ class ModelConfig(BaseConfig):
         if v is None:
             return v
         return os.path.realpath(os.path.expanduser(v))
-
-    @model_validator(mode="after")
-    def validate_rlupdate_fields(self):
-        if self.query_budget_candidates is not None:
-            invalid = [value for value in self.query_budget_candidates if value <= 0 or value > self.num_queries]
-            if invalid:
-                raise ValueError(
-                    "query_budget_candidates values must be in "
-                    f"[1, {self.num_queries}], got {invalid}"
-                )
-        if self.decoder_depth_candidates is not None:
-            invalid = [value for value in self.decoder_depth_candidates if value < 0 or value > self.dec_layers]
-            if invalid:
-                raise ValueError(
-                    "decoder_depth_candidates values must be in "
-                    f"[0, {self.dec_layers}], got {invalid}"
-                )
-        if self.query_speed_score_coef < 0:
-            raise ValueError("query_speed_score_coef must be non-negative")
-        if self.query_advantage_weight < 0:
-            raise ValueError("query_advantage_weight must be non-negative")
-        if self.query_dpo_beta <= 0:
-            raise ValueError("query_dpo_beta must be positive")
-        return self
-
 
 class RFDETRBaseConfig(ModelConfig):
     """

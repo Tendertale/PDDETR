@@ -2,17 +2,15 @@ from __future__ import annotations
 
 import torch
 
-from RLUpdate.src.calibrate import FixedActionController
+from rfdetr.models.decoder_execution import DecoderExecution
 from rfdetr.models.lwdetr import PostProcess
 
 
-def test_fixed_action_controller_returns_exact_depth_and_query() -> None:
-    controller = FixedActionController(num_layers=3, num_queries=17)
+def test_decoder_execution_is_an_immutable_fixed_pair_value() -> None:
+    execution = DecoderExecution(depth=3, query=17)
 
-    action, _, _, _ = controller.get_action(torch.zeros(2, 4))
-
-    assert action["num_layers"].tolist() == [3, 3]
-    assert action["num_queries"].tolist() == [17, 17]
+    assert execution.depth == 3
+    assert execution.query == 17
 
 
 def test_postprocess_limits_topk_to_available_low_query_candidates() -> None:

@@ -1,3 +1,9 @@
+"""既有轻量 CCM 变体及其按配置构建入口。
+
+这些变体保持独立于 Catalog 和 Pair 决策：它们只输出图像复杂度表征，确保更换设备
+时无需改变 CCM 或重新训练 Router。
+"""
+
 from __future__ import annotations
 
 from typing import Sequence
@@ -10,6 +16,7 @@ from RLUpdate.src.complexity import ComplexityOutput, compute_ccm_aux_targets
 
 
 def _resolve_embedding_dim(num_buckets: int, embedding_dim: int | None) -> int:
+    """统一处理显式 embedding 维度与沿用桶数的默认行为。"""
     return int(num_buckets if embedding_dim is None else embedding_dim)
 
 
@@ -48,6 +55,7 @@ class TokenPoolCCM(nn.Module):
         spatial_shapes: torch.Tensor | Sequence[Sequence[int]] | None = None,
         targets: list[dict] | None = None,
     ) -> ComplexityOutput:
+        """对空间特征或 token 平均池化，输出轻量复杂度表征与可选辅助损失。"""
         del spatial_shapes
         if features.dim() == 4:
             pooled = features.mean(dim=(2, 3))
@@ -114,6 +122,7 @@ class LightConvCCM(nn.Module):
         features: torch.Tensor,
         spatial_shapes: torch.Tensor | Sequence[Sequence[int]] | None,
     ) -> torch.Tensor:
+        """把 P4 特征或展平 memory 统一为卷积可消费的特征图。"""
         if features.dim() == 4:
             if features.shape[1] != self.in_channels:
                 raise ValueError(f"Expected feature channels {self.in_channels}, got {features.shape[1]}")
@@ -140,6 +149,7 @@ class LightConvCCM(nn.Module):
         spatial_shapes: torch.Tensor | Sequence[Sequence[int]] | None = None,
         targets: list[dict] | None = None,
     ) -> ComplexityOutput:
+        """执行轻量空间聚合并返回路由所需 embedding。"""
         feature_map = self._as_feature_map(features, spatial_shapes)
         conv_out = F.relu(self.conv(feature_map))
         pooled = self.pool(conv_out).flatten(1)
@@ -204,6 +214,7 @@ class SlimDilatedCCM(nn.Module):
         features: torch.Tensor,
         spatial_shapes: torch.Tensor | Sequence[Sequence[int]] | None,
     ) -> torch.Tensor:
+        """把 P4 特征或展平 memory 统一为膨胀卷积可消费的特征图。"""
         if features.dim() == 4:
             if features.shape[1] != self.in_channels:
                 raise ValueError(f"Expected feature channels {self.in_channels}, got {features.shape[1]}")
@@ -230,6 +241,7 @@ class SlimDilatedCCM(nn.Module):
         spatial_shapes: torch.Tensor | Sequence[Sequence[int]] | None = None,
         targets: list[dict] | None = None,
     ) -> ComplexityOutput:
+        """以压缩的空洞卷积提取保守回退用的复杂度 embedding。"""
         feature_map = self._as_feature_map(features, spatial_shapes)
         encoded = self.counter(self.proj(feature_map))
         pooled = self.pool(encoded).flatten(1)
@@ -260,6 +272,7 @@ def build_light_ccm(
     num_buckets: int,
     embedding_dim: int | None = None,
 ) -> nn.Module:
+    """按显式变体名创建既有轻量 CCM，避免训练与部署选择不同网络结构。"""
     normalized = str(variant).strip().lower()
     if normalized == "token_pool":
         return TokenPoolCCM(
@@ -286,6 +299,7 @@ def build_light_ccm(
 
 
 def infer_light_ccm_variant(state: dict[str, torch.Tensor]) -> str | None:
+    """从 checkpoint 键名识别轻量 CCM 变体，用于安全恢复已有权重。"""
     if "complexity_module.mlp.0.weight" in state:
         return "token_pool"
     if "complexity_module.conv.weight" in state:

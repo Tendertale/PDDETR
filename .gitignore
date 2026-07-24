@@ -1,6 +1,7 @@
 claude.md
 agents.md
 .codex/
+.agents/
 experiments/
 .claude/
 outputs/
@@ -14,9 +15,9 @@ __pycache__/
 *.pyc
 *.egg-info/
 .venv/
-uv.lock
 /design
 /docs
 VibeRDP.zip
 scripts/schedule_train.sh
 AGENTS.md
+Outpus/

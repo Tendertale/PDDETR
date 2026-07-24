@@ -1,12 +1,7 @@
-# ------------------------------------------------------------------------
-#todo:当前 CCM 更像“用分割式 head 做图像级 summarization”。如果没有 ablation 证明这 3 层 dilated conv 明显优于 GAP + MLP 或 轻量 1-2 层 conv + pool，那默认应视为过设计
-# ------------------------------------------------------------------------
+"""供已标定 TierPPO 复用的 Encoder 特征复杂度侧通道。
 
-"""DQ-DETR-inspired content complexity side-channel for RLUpdate.
-
-CCM v2 (2026-05-13): 连续 embedding 回归替代 hard bucket 分类.
-方案 B — 输出 8 维连续向量, 直接拼入 agent state encoder.
-辅助 head 回归 size-weighted effective count + COCO small/medium ratios.
+CCM 只为每张图像提取路由状态；它不直接选择 ``(D,Q)``，实际 Pair 始终由 Catalog
+将抽象档位映射得到，从而保留设备相关的部署边界。
 """
 
 from __future__ import annotations
@@ -20,84 +15,19 @@ from torch import nn
 
 
 @dataclass(frozen=True)
-class ComplexityBuckets:
-    """Object-count thresholds (保留用于日志和方案A备选)."""
-
-    thresholds: tuple[int, ...] = (2, 5, 10)
-
-    def __post_init__(self) -> None:
-        if not self.thresholds:
-            raise ValueError("thresholds must not be empty")
-        previous = -1
-        for threshold in self.thresholds:
-            if int(threshold) <= previous:
-                raise ValueError("thresholds must be strictly increasing")
-            previous = int(threshold)
-
-    @property
-    def num_buckets(self) -> int:
-        return len(self.thresholds) + 1
-
-
-@dataclass(frozen=True)
 class ComplexityOutput:
-    """CCM v2 输出: 连续 embedding + 可选 aux_loss (hard bucket 已移除)."""
+    """连续复杂度嵌入、日志分数及可选的监督辅助损失。"""
 
     embedding: torch.Tensor       # [B, embedding_dim] 连续向量
     score: torch.Tensor           # [B] 标量复杂度 (embedding mean), 用于日志
     aux_loss: torch.Tensor | None  # 辅助回归 MSE loss, 训练时从 targets 计算
     feature_map: torch.Tensor | None = None
 
-    @property
-    def logits(self) -> torch.Tensor:
-        """兼容 CCM v1 测试口径：embedding 作为连续 logits 视图。"""
-        return self.embedding
-
-    @property
-    def bucket(self) -> torch.Tensor:
-        """兼容旧 bucket 分类接口，按 score 分段映射。"""
-        score = self.score.detach().reshape(-1)
-        normalized = score.sigmoid().clamp(0.0, 1.0 - torch.finfo(score.dtype).eps)
-        bucket = torch.clamp((normalized * self.embedding.shape[1]).to(dtype=torch.long), min=0, max=self.embedding.shape[1] - 1)
-        return bucket.reshape(self.score.shape)
-
-
-def build_count_bucket_targets(counts: torch.Tensor, buckets: ComplexityBuckets) -> torch.Tensor:
-    """Map object counts to inclusive threshold buckets (方案A 备选, 注释保留)."""
-
-    counts = counts.reshape(-1).to(dtype=torch.long)
-    targets = torch.zeros_like(counts)
-    for threshold in buckets.thresholds:
-        targets = targets + (counts > int(threshold)).to(dtype=torch.long)
-    return targets
-
-
-def map_complexity_bucket_to_query_budget(
-    bucket: torch.Tensor,
-    query_budgets: Sequence[int],
-) -> torch.Tensor:
-    """把复杂度 bucket 索引映射到 query budget 调度表。
-
-    兼容旧测试与旧调用口径：bucket 已经是离散索引时，直接按位置取值。
-    """
-    budgets = tuple(int(value) for value in query_budgets)
-    if not budgets:
-        raise ValueError("query_budgets must not be empty")
-    indices = bucket.to(dtype=torch.long).reshape(-1)
-    if torch.any(indices < 0) or torch.any(indices >= len(budgets)):
-        raise ValueError(
-            f"bucket indices must be in [0, {len(budgets) - 1}], got {indices.tolist()}"
-        )
-    table = torch.tensor(budgets, dtype=torch.long, device=bucket.device)
-    return table[indices].reshape(bucket.shape)
-
-
 def compute_ccm_aux_targets(targets: list[dict]) -> torch.Tensor | None:
-    """Compute CCM v2 aux regression targets from COCO GT targets.
+    """从 COCO 标注计算 CCM v2 的辅助回归目标。
 
-    2026-05-20: shared by CCM forward, depth PPO, and mix rollout so PPO
-    buffers store aux_target while the update step owns aux_loss construction.
-    Returns [B, 3]: normalized_effective_count, small_ratio, medium_ratio.
+    CCM 预训练和 TierPPO 共用此函数，确保两阶段遵循完全相同的图像复杂度监督口径。
+    返回 ``[B, 3]``：归一化有效目标数、小目标比例和中目标比例。
     """
     if not targets:
         return None
@@ -120,20 +50,11 @@ def compute_ccm_aux_targets(targets: list[dict]) -> torch.Tensor | None:
     return torch.tensor(batch_targets, dtype=torch.float32)
 
 
-# [方案A 备选] 多维联合分桶: effective_count × small_ratio → 联合 bucket
-# 实现为独立函数, 注释保留. 通过运行时 config.ccm_mode 切换对比.
-#
-# def _build_multi_dim_bucket_targets(effective_counts, small_ratios, ...):
-#     """3x3 joint bucketing for A/B comparison."""
-#     ...
-
-
 class CountingComplexityModule(nn.Module):
-    """CCM v2: 连续 embedding 回归, 无 hard bucket, 无 CE loss (Plan Q6/Q7, 2026-05-13).
+    """现有的空洞卷积 CCM，以连续嵌入表达图像复杂度。
 
-    [历史代码] CCM v1: 6 层膨胀卷积 → classifier(256,4) → CE(计数bucket).
-    替换原因: 单峰分布导致大部分图挤在 bucket 2, 纯计数无法区分
-    '5 个 large easy' vs '5 个 small hard'.
+    保持既有 CCM 结构不变，只将其输出作为四档路由器的输入，避免本轮修改扩大为
+    复杂度模块或量化模块的重新设计。
     """
 
     EMBEDDING_DIM = 8
@@ -142,7 +63,7 @@ class CountingComplexityModule(nn.Module):
         self,
         in_channels: int,
         hidden_channels: int = 256,
-        num_buckets: int = 4,     # 保留兼容, v2 忽略
+        num_buckets: int = 4,
         embedding_dim: int | None = None,
     ) -> None:
         super().__init__()
@@ -152,15 +73,15 @@ class CountingComplexityModule(nn.Module):
             raise ValueError(f"hidden_channels must be > 0, got {hidden_channels}")
         self.in_channels = int(in_channels)
         self.hidden_channels = int(hidden_channels)
-        self.num_buckets = int(num_buckets)                     #让推理时的 depth/query 联动能工作，保留旧的 bucket 语义兼容
+        self.num_buckets = int(num_buckets)
         self.embedding_dim = int(num_buckets if embedding_dim is None else embedding_dim)
         self.proj_channels = 512
         self.proj = nn.Conv2d(self.in_channels, self.proj_channels, kernel_size=1)
         self.counter = self._make_dilated_stack((512, 256, 256), in_channels=self.proj_channels)
         self.pool = nn.AdaptiveAvgPool2d((1, 1))
-        self.regressor = nn.Linear(256, self.embedding_dim)       # 主输出
-        self.aux_head = nn.Linear(self.embedding_dim, 3)          # 辅助回归: [eff_count, small_ratio, medium_ratio]
-        self.complexity_head = nn.Linear(self.embedding_dim, 1)   # 直接预测 GT complexity (detach, 不回传 regressor)
+        self.regressor = nn.Linear(256, self.embedding_dim)
+        self.aux_head = nn.Linear(self.embedding_dim, 3)
+        self.complexity_head = nn.Linear(self.embedding_dim, 1)
 
     def _make_dilated_stack(
         self,
@@ -203,11 +124,7 @@ class CountingComplexityModule(nn.Module):
         return features[:, :token_count, :].transpose(1, 2).reshape(features.shape[0], self.in_channels, height, width)
 
     def _compute_aux_targets(self, targets: list[dict]) -> torch.Tensor | None:
-        """从 COCO GT targets 计算辅助回归目标.
-
-        2026-05-20: delegate to shared PPO/CCM aux_target helper so mix and
-        depth paths cannot diverge on target semantics.
-        """
+        """委托共享函数生成 COCO 辅助目标，避免预训练与 PPO 目标定义漂移。"""
         return compute_ccm_aux_targets(targets)
 
     def forward(
@@ -216,13 +133,17 @@ class CountingComplexityModule(nn.Module):
         spatial_shapes: torch.Tensor | Sequence[Sequence[int]] | None = None,
         targets: list[dict] | None = None,
     ) -> ComplexityOutput:
+        """从 P4 特征或展平 Encoder memory 提取连续复杂度状态。
+
+        训练传入标注时额外输出辅助损失；评估和部署不需要标注，因此不会依赖监督信息。
+        """
         feature_map = self._as_feature_map(features, spatial_shapes)
         if feature_map.shape[1] != self.in_channels:
             raise ValueError(f"Expected feature channels {self.in_channels}, got {feature_map.shape[1]}")
         encoded = self.counter(self.proj(feature_map))
         pooled = self.pool(encoded).flatten(1)
-        embedding = self.regressor(pooled)               # [B, 8] 连续
-        score = embedding.mean(dim=-1)                    # [B] 日志用标量
+        embedding = self.regressor(pooled)
+        score = embedding.mean(dim=-1)
 
         aux_loss = None
         if targets is not None:
@@ -238,27 +159,3 @@ class CountingComplexityModule(nn.Module):
             aux_loss=aux_loss,
             feature_map=feature_map,
         )
-
-
-def reduce_query_budgets_for_buckets(
-    query_budgets: Sequence[int],
-    *,
-    num_buckets: int,
-) -> tuple[int, ...]:
-    """把任意长度的 query 候选压缩成与复杂度 bucket 数一致的调度表。"""
-    budgets = tuple(sorted({int(value) for value in query_budgets}))
-    if not budgets:
-        raise ValueError("query_budgets must not be empty")
-    if num_buckets < 2:
-        raise ValueError(f"num_buckets must be >= 2, got {num_buckets}")
-    if len(budgets) < num_buckets:
-        raise ValueError(
-            f"Need at least {num_buckets} query budgets to cover complexity buckets, got {budgets}"
-        )
-    if len(budgets) == num_buckets:
-        return budgets
-    positions = torch.linspace(0, len(budgets) - 1, steps=num_buckets).round().to(dtype=torch.long).tolist()
-    reduced = tuple(budgets[index] for index in positions)
-    if len(set(reduced)) != len(reduced):
-        raise ValueError(f"Reduced query budgets must stay unique, got {reduced} from {budgets}")
-    return reduced

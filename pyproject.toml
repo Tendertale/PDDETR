@@ -1,2 +1,53 @@
+[build-system]
+requires = ["hatchling>=1.26,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "pmdetr"
+version = "0.1.0"
+description = "Device-calibrated decoder Pair routing for RF-DETR"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "albumentations>=1.4,<2",
+  "einops>=0.8,<1",
+  "matplotlib>=3.9,<4",
+  "numpy>=1.26,<3",
+  "pandas>=2.2,<3",
+  "peft>=0.14,<1",
+  "pillow>=10,<12",
+  "pycocotools>=2.0.8,<3",
+  "pydantic>=2.9,<3",
+  "pyyaml>=6,<7",
+  "requests>=2.32,<3",
+  "scipy>=1.13,<2",
+  "supervision>=0.25,<1",
+  "torch==2.6.0",
+  "torchvision==0.21.0",
+  "tqdm>=4.66,<5",
+  "transformers==4.47.1"
+]
+
+[dependency-groups]
+dev = [
+  "pytest>=8.3,<9",
+  "pytest-cov>=5,<7"
+]
+
+# PMDETR 的正式 Pair 测试依赖 CUDA。将 PyTorch 生态固定到官方 CUDA 12.6 索引，
+# 防止 uv 从默认 PyPI 解析 CPU-only wheel；cu126 与本项目的 CPython 3.12 兼容。
+[tool.uv.sources]
+torch = { index = "pytorch-cu126" }
+torchvision = { index = "pytorch-cu126" }
+
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
+explicit = true
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/rfdetr", "RLUpdate"]
+
 [tool.pytest.ini_options]
-testpaths = ["tests/"]
+testpaths = ["tests"]
+pythonpath = [".", "src"]
+addopts = "-ra"

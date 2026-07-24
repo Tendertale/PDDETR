@@ -2,7 +2,11 @@
 
 # ------------------------------------------------------------------------
 
-"""CCM pre-training on frozen runtime complexity features."""
+"""在冻结检测器运行时特征上进行既有 CCM 的独立预训练。
+
+该路径只学习复杂度表征，不接入 Catalog、Pair 奖励或 PPO；这样它可以作为 TierPPO
+的可选初始化，同时不改变本轮固定 Pair 路由设计。
+"""
 
 from __future__ import annotations
 
@@ -13,8 +17,9 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, SequentialSampler
 
+from RLUpdate.policy.complexity_targets import compute_image_complexity_from_targets
+from RLUpdate.progress_reporting import BatchProgressReporter
 from RLUpdate.src.complexity import CountingComplexityModule
-from RLUpdate.src.reward import compute_image_complexity_from_targets
 from RLUpdate.train.config import log_dir, save_checkpoint_artifact, with_artifact_provenance, write_final_report, write_train_log
 
 if TYPE_CHECKING:
@@ -22,7 +27,7 @@ if TYPE_CHECKING:
 
 
 def _move_targets_to_device(targets: list[dict[str, Any]], device: torch.device) -> list[dict[str, Any]]:
-    """Move tensor target fields to the pre-training device."""
+    """将标注中的张量字段移动到预训练设备，保留非张量元数据。"""
     return [
         {key: value.to(device) if torch.is_tensor(value) else value for key, value in target.items()}
         for target in targets
@@ -39,7 +44,7 @@ def _build_ccm_dataloader(
     device: str,
     pretrain_weights: str,
 ):
-    """Build a COCO dataloader plus the frozen detector wrapper used for feature extraction."""
+    """构建 COCO 数据加载器与只用于特征提取的冻结检测器包装器。"""
     from RLUpdate.src.modeling import build_model_wrapper
     from rfdetr.datasets import build_dataset
     from rfdetr.util import misc as utils
@@ -77,7 +82,11 @@ def _extract_ccm_features(
     targets: list[dict[str, Any]],
     device: torch.device,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Extract the same complexity_input memory that LWDETR passes to the RL controller."""
+    """提取与 LWDETR 路由接缝一致的 complexity memory。
+
+    预训练必须复用真实运行时输入格式，否则 CCM 在离线训练得到的表征会与 TierPPO
+    或部署时看到的 Encoder 特征发生分布错位。
+    """
     from rfdetr.models.transformer import flatten_multi_level_features
 
     model = wrapper.model.model
@@ -100,7 +109,7 @@ def _extract_ccm_features(
 
 
 def _build_ccm(model_size: str, device: torch.device) -> CountingComplexityModule:
-    """Build a CCM with detector hidden size matching the selected RF-DETR variant."""
+    """以所选 RF-DETR 的隐藏维度构建 CCM，确保输入通道严格匹配。"""
     from RLUpdate.src.modeling import get_model_spec
 
     detector_hidden_dim = int(get_model_spec(model_size).config_cls()().hidden_dim)
@@ -118,7 +127,7 @@ def _compute_pretrain_losses(
     targets: list[dict[str, Any]],
     complexity_target: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute CCM aux and scalar-complexity regression losses for one batch."""
+    """计算一个批次的 CCM 辅助回归与标量复杂度回归损失。"""
     ccm_output = ccm(complexity_memory, spatial_shapes=complexity_spatial_shapes, targets=None)
     embedding = ccm_output.embedding
 
@@ -141,15 +150,17 @@ def _train_ccm_epoch(
     device: torch.device,
     *,
     max_batches: int | None = None,
+    reporter: BatchProgressReporter | None = None,
 ) -> dict[str, float]:
-    """Train CCM for one epoch while keeping detector feature extraction frozen."""
+    """训练一个 CCM epoch，同时保持检测器特征提取完全冻结。"""
     ccm.train()
     total_aux_loss = 0.0
     total_complexity_loss = 0.0
     batch_count = 0
     batch_limit = max_batches if max_batches is not None else len(loader)
 
-    for samples, targets in itertools.islice(loader, int(batch_limit)):
+    for step, (samples, targets) in enumerate(itertools.islice(loader, int(batch_limit)), start=1):
+        batch_started_at, data_time = reporter.begin_batch() if reporter else (0.0, 0.0)
         samples = samples.to(device)
         moved_targets = _move_targets_to_device(targets, device)
         complexity_memory, complexity_spatial_shapes, complexity_target = _extract_ccm_features(
@@ -169,8 +180,18 @@ def _train_ccm_epoch(
 
         optimizer.zero_grad(set_to_none=True)
         total_loss.backward()
-        torch.nn.utils.clip_grad_norm_(ccm.parameters(), max_norm=1.0)
+        gradient_norm = torch.nn.utils.clip_grad_norm_(ccm.parameters(), max_norm=1.0)
         optimizer.step()
+
+        if reporter:
+            reporter.finish_batch(
+                step=step,
+                started_at=batch_started_at,
+                data_time=data_time,
+                losses={"total": total_loss, "aux": aux_loss, "complexity": complexity_loss},
+                optimizer={"learning_rate": optimizer.param_groups[0]["lr"], "gradient_norm": gradient_norm},
+                extra={"phase": "train"},
+            )
 
         total_aux_loss += float(aux_loss.item())
         total_complexity_loss += float(complexity_loss.item())
@@ -192,14 +213,16 @@ def _validate_ccm(
     device: torch.device,
     *,
     max_batches: int,
+    reporter: BatchProgressReporter | None = None,
 ) -> dict[str, float]:
-    """Validate CCM scalar and aux targets on a held-out loader subset."""
+    """在验证子集上评估 CCM 的标量复杂度与辅助目标误差。"""
     ccm.eval()
     total_aux_loss = 0.0
     total_complexity_loss = 0.0
     batch_count = 0
 
-    for samples, targets in itertools.islice(loader, int(max_batches)):
+    for step, (samples, targets) in enumerate(itertools.islice(loader, int(max_batches)), start=1):
+        batch_started_at, data_time = reporter.begin_batch() if reporter else (0.0, 0.0)
         samples = samples.to(device)
         moved_targets = _move_targets_to_device(targets, device)
         complexity_memory, complexity_spatial_shapes, complexity_target = _extract_ccm_features(
@@ -218,6 +241,14 @@ def _validate_ccm(
         total_aux_loss += float(aux_loss.item())
         total_complexity_loss += float(complexity_loss.item())
         batch_count += 1
+        if reporter:
+            reporter.finish_batch(
+                step=step,
+                started_at=batch_started_at,
+                data_time=data_time,
+                losses={"total": aux_loss + complexity_loss, "aux": aux_loss, "complexity": complexity_loss},
+                extra={"phase": "validation"},
+            )
 
     count = max(1, batch_count)
     return {
@@ -247,7 +278,11 @@ def _checkpoint_payload(
 
 
 def run_ccm_pretrain(config: "TrainConfig") -> dict[str, Any]:
-    """Run independent CCM pre-training and save a loadable CCM checkpoint."""
+    """执行独立 CCM 预训练并保存可加载 checkpoint。
+
+    此入口故意不生成或修改 ActionCatalog；Catalog 是设备标定产物，CCM 预训练只为
+    之后的图像复杂度路由提供初始化。
+    """
     device = torch.device(config.runtime.device)
     ccm_cfg = config.ccm_pretrain
     output_dir = log_dir(config)
@@ -284,6 +319,11 @@ def run_ccm_pretrain(config: "TrainConfig") -> dict[str, Any]:
     val_metrics: dict[str, float] | None = None
 
     for epoch in range(1, int(ccm_cfg.epochs) + 1):
+        train_steps = int(ccm_cfg.train_batches if ccm_cfg.train_batches is not None else len(train_loader))
+        train_reporter = BatchProgressReporter(
+            "CCM-train", print_freq=config.runtime.print_freq, device=device
+        )
+        train_reporter.start_epoch(epoch, int(ccm_cfg.epochs), train_steps)
         train_metrics = _train_ccm_epoch(
             ccm,
             wrapper,
@@ -291,15 +331,21 @@ def run_ccm_pretrain(config: "TrainConfig") -> dict[str, Any]:
             optimizer,
             device,
             max_batches=ccm_cfg.train_batches,
+            reporter=train_reporter,
         )
         should_validate = epoch % int(ccm_cfg.swap_test_interval) == 0 or epoch == int(ccm_cfg.epochs)
         if should_validate:
+            validation_reporter = BatchProgressReporter(
+                "CCM-validation", print_freq=config.runtime.print_freq, device=device
+            )
+            validation_reporter.start_epoch(epoch, int(ccm_cfg.epochs), int(ccm_cfg.val_batches))
             val_metrics = _validate_ccm(
                 ccm,
                 wrapper,
                 val_loader,
                 device,
                 max_batches=ccm_cfg.val_batches,
+                reporter=validation_reporter,
             )
             checkpoint_path = output_dir / f"ccm_epoch_{epoch}.pth"
             save_checkpoint_artifact(
@@ -316,6 +362,17 @@ def run_ccm_pretrain(config: "TrainConfig") -> dict[str, Any]:
             if val_metrics["total_loss"] < best_val_loss:
                 best_val_loss = val_metrics["total_loss"]
                 best_checkpoint_path = checkpoint_path
+
+        train_reporter.log_summary(
+            f"CCM epoch {epoch}/{ccm_cfg.epochs} summary",
+            {
+                "train total loss": f"{train_metrics['total_loss']:.4f}",
+                "train aux loss": f"{train_metrics['aux_loss']:.4f}",
+                "train complexity loss": f"{train_metrics['complexity_loss']:.4f}",
+                "validation total loss": f"{val_metrics['total_loss']:.4f}" if val_metrics else None,
+                "learning rate": f"{optimizer.param_groups[0]['lr']:.3e}",
+            },
+        )
 
         log_entry = {
             "mode": "ccm_pretrain",
