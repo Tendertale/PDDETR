@@ -4,6 +4,10 @@ Run these commands with `uv`. Full calibration and COCO experiments belong on
 the server; local development should run only help, imports and fake-model
 smoke tests.
 
+**Full/Light FFN、标定复用流水线、epoch/环境与验收说明**见：
+
+- [`backbone-ffn-and-calib-reuse-guide.md`](backbone-ffn-and-calib-reuse-guide.md)
+
 正式训练、质量标定和目标设备 Pair 测试必须使用 CUDA。项目的 `uv` 依赖已固定为
 官方 PyTorch CUDA 12.6 wheel；同步后先确认 GPU 可见：
 
