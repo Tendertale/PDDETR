@@ -15,11 +15,11 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn.functional as F
+from torch import nn
 from torch.utils.data import DataLoader, SequentialSampler
 
 from RLUpdate.policy.complexity_targets import compute_image_complexity_from_targets
 from RLUpdate.progress_reporting import BatchProgressReporter
-from RLUpdate.src.complexity import CountingComplexityModule
 from RLUpdate.train.config import log_dir, save_checkpoint_artifact, with_artifact_provenance, write_final_report, write_train_log
 
 if TYPE_CHECKING:
@@ -108,34 +108,59 @@ def _extract_ccm_features(
     return complexity_memory, complexity_spatial_shapes, complexity_target
 
 
-def _build_ccm(model_size: str, device: torch.device) -> CountingComplexityModule:
+def _build_ccm(model_size: str, device: torch.device, *, ccm_variant: str = "baseline") -> nn.Module:
     """以所选 RF-DETR 的隐藏维度构建 CCM，确保输入通道严格匹配。"""
+    from RLUpdate.policy.ccm_factory import build_existing_ccm
     from RLUpdate.src.modeling import get_model_spec
 
     detector_hidden_dim = int(get_model_spec(model_size).config_cls()().hidden_dim)
-    return CountingComplexityModule(
-        in_channels=detector_hidden_dim,
-        hidden_channels=256,
-        embedding_dim=8,
-    ).to(device)
+    ccm = build_existing_ccm(
+        feature_dim=detector_hidden_dim,
+        variant=ccm_variant,
+        hidden_channels=None,
+        use_ccm=True,
+    )
+    if ccm is None:
+        raise RuntimeError("CCM pretrain requires use_ccm=True")
+    return ccm.to(device)
 
 
 def _compute_pretrain_losses(
-    ccm: CountingComplexityModule,
+    ccm: nn.Module,
     complexity_memory: torch.Tensor,
     complexity_spatial_shapes: torch.Tensor,
     targets: list[dict[str, Any]],
     complexity_target: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """计算一个批次的 CCM 辅助回归与标量复杂度回归损失。"""
+    """计算一个批次的 CCM 辅助回归与标量复杂度回归损失。
+
+    对 ES-MoE CCM：forward(targets=None) 仍会在 train 态写入 MoE aux，
+    此处把它并入 aux_loss，使负载均衡与 z-loss 参与预训练。
+    """
     ccm_output = ccm(complexity_memory, spatial_shapes=complexity_spatial_shapes, targets=None)
     embedding = ccm_output.embedding
 
-    aux_targets = ccm._compute_aux_targets(targets)
+    if hasattr(ccm, "_compute_aux_targets"):
+        aux_targets = ccm._compute_aux_targets(targets)
+    else:
+        from RLUpdate.src.complexity import compute_ccm_aux_targets
+
+        aux_targets = compute_ccm_aux_targets(targets)
+
     if aux_targets is None:
         aux_loss = torch.zeros((), device=embedding.device)
     else:
         aux_loss = F.mse_loss(ccm.aux_head(embedding), aux_targets.to(embedding.device))
+
+    # YOLO-Master 风格 mixture aux：只在本步 CCM.forward 内计数一次。
+    moe_aux = getattr(getattr(ccm, "moe", None), "aux_loss", None)
+    if moe_aux is None:
+        breakdown = getattr(ccm, "last_loss_breakdown", None) or {}
+        moe_value = breakdown.get("moe_aux")
+        if moe_value is not None and ccm.training:
+            moe_aux = torch.as_tensor(float(moe_value), device=embedding.device, dtype=embedding.dtype)
+    if moe_aux is not None and torch.is_tensor(moe_aux):
+        aux_loss = aux_loss + moe_aux
 
     complexity_pred = ccm.complexity_head(embedding.detach()).squeeze(-1)
     complexity_loss = F.mse_loss(complexity_pred, complexity_target.to(embedding.device))
@@ -143,7 +168,7 @@ def _compute_pretrain_losses(
 
 
 def _train_ccm_epoch(
-    ccm: CountingComplexityModule,
+    ccm: nn.Module,
     wrapper,
     loader: DataLoader,
     optimizer: torch.optim.Optimizer,
@@ -207,7 +232,7 @@ def _train_ccm_epoch(
 
 @torch.no_grad()
 def _validate_ccm(
-    ccm: CountingComplexityModule,
+    ccm: nn.Module,
     wrapper,
     loader: DataLoader,
     device: torch.device,
@@ -260,7 +285,7 @@ def _validate_ccm(
 
 def _checkpoint_payload(
     *,
-    ccm: CountingComplexityModule,
+    ccm: nn.Module,
     model_size: str,
     epoch: int,
     train_metrics: dict[str, float],
@@ -306,7 +331,8 @@ def run_ccm_pretrain(config: "TrainConfig") -> dict[str, Any]:
         pretrain_weights=config.model.base_detector_pth,
     )
 
-    ccm = _build_ccm(config.model.size, device)
+    ccm_variant = getattr(config.tier_ppo, "ccm_variant", "baseline")
+    ccm = _build_ccm(config.model.size, device, ccm_variant=str(ccm_variant))
     optimizer = torch.optim.AdamW(
         ccm.parameters(),
         lr=float(ccm_cfg.learning_rate),

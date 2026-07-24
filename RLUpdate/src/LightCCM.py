@@ -271,6 +271,8 @@ def build_light_ccm(
     hidden_channels: int,
     num_buckets: int,
     embedding_dim: int | None = None,
+    num_experts: int = 4,
+    top_k: int = 2,
 ) -> nn.Module:
     """按显式变体名创建既有轻量 CCM，避免训练与部署选择不同网络结构。"""
     normalized = str(variant).strip().lower()
@@ -295,11 +297,25 @@ def build_light_ccm(
             num_buckets=num_buckets,
             embedding_dim=embedding_dim,
         )
+    if normalized in {"es_moe_light_conv", "es_moe"}:
+        from RLUpdate.src.ccm_moe import EsMoeLightConvCCM
+
+        return EsMoeLightConvCCM(
+            in_channels=in_channels,
+            hidden_channels=hidden_channels,
+            num_buckets=num_buckets,
+            embedding_dim=embedding_dim,
+            num_experts=num_experts,
+            top_k=top_k,
+        )
     raise ValueError(f"Unsupported LightCCM variant: {variant}")
 
 
 def infer_light_ccm_variant(state: dict[str, torch.Tensor]) -> str | None:
     """从 checkpoint 键名识别轻量 CCM 变体，用于安全恢复已有权重。"""
+    keys = set(state)
+    if any(key.startswith("complexity_module.moe.") or key.startswith("moe.") for key in keys):
+        return "es_moe_light_conv"
     if "complexity_module.mlp.0.weight" in state:
         return "token_pool"
     if "complexity_module.conv.weight" in state:
