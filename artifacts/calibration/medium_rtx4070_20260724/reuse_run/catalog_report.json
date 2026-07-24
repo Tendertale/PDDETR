@@ -1,0 +1,45 @@
+{
+  "catalog_path": "C:\\Users\\Ardeon\\Documents\\PMDETR\\Outputs\\calib_reuse_run\\20260724T175920Z\\action_catalog.json",
+  "catalog_hash": "01352aa8f8a2cedef480e9ec29a6ecc5399a0e69241efac1151a8445106f6e4c",
+  "pair_count": 307,
+  "routes": {
+    "accuracy": {
+      "pair_ids_by_tier": [
+        "d3_q198",
+        "d3_q276",
+        "d4_q202",
+        "d4_q300"
+      ],
+      "max_ap_drop": 0.005,
+      "fallback_pair_id": "d4_q300"
+    },
+    "balanced": {
+      "pair_ids_by_tier": [
+        "d3_q97",
+        "d3_q97",
+        "d3_q276",
+        "d4_q300"
+      ],
+      "max_ap_drop": 0.01,
+      "fallback_pair_id": "d4_q300"
+    },
+    "latency": {
+      "pair_ids_by_tier": [
+        "d2_q274",
+        "d2_q274",
+        "d3_q97",
+        "d4_q300"
+      ],
+      "max_ap_drop": 0.03,
+      "fallback_pair_id": "d4_q300"
+    }
+  },
+  "metadata": {
+    "model_size": "medium",
+    "detector_artifact_hash": "749ff6071828aaffac63e204c4f4135ed3d6cdae4d702e086c360edc3b5768c8",
+    "input_resolution": 576,
+    "device_fingerprint": "11cf50b918baf7e330946f6ad890813eec12a86614627932a30c4b9633e45d87",
+    "quality_source_hash": "620806ac06bf4ca0e84c69043d3742caa95e2feb99608a7a2f84ad320b993dbf",
+    "latency_source_hash": "c6ed72cdabf6cef66cce13dd143eadafd8bace0e58779be1bb8864acac392167"
+  }
+}

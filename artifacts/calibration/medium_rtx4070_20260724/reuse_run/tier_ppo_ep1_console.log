@@ -1,0 +1,85 @@
+UserWarning: A new version of Albumentations is available: 2.0.8 (you have 1.4.24). Upgrade using: pip install -U albumentations. To disable automatic update checks, set the environment variable NO_ALBUMENTATIONS_UPDATE to 1.
+[2026-07-25 02:00:28] [WARNING] rf-detr - Using a different number of positional encodings than DINOv2, which means we're not loading DINOv2 backbone weights. This is not a problem if finetuning a pretrained RF-DETR model.
+[2026-07-25 02:00:28] [WARNING] rf-detr - Using patch size 16 instead of 14, which means we're not loading DINOv2 backbone weights. This is not a problem if finetuning a pretrained RF-DETR model.
+[2026-07-25 02:00:28] [INFO] rf-detr - Loading pretrain weights
+[2026-07-25 02:00:29] [INFO] rf-detr - Building COCO train dataset with square resize at resolution 576
+[2026-07-25 02:00:29] [INFO] rf-detr - Built 1 Albumentations transforms from config
+[2026-07-25 02:00:29] [INFO] rf-detr - Built 1 Albumentations transforms from config
+C:\Users\Ardeon\Documents\PMDETR\.venv\Lib\site-packages\albumentations\__init__.py:24: UserWarning: A new version of Albumentations is available: 2.0.8 (you have 1.4.24). Upgrade using: pip install -U albumentations. To disable automatic update checks, set the environment variable NO_ALBUMENTATIONS_UPDATE to 1.
+  check_for_updates()
+C:\Users\Ardeon\Documents\PMDETR\.venv\Lib\site-packages\albumentations\__init__.py:24: UserWarning: A new version of Albumentations is available: 2.0.8 (you have 1.4.24). Upgrade using: pip install -U albumentations. To disable automatic update checks, set the environment variable NO_ALBUMENTATIONS_UPDATE to 1.
+  check_for_updates()
+RuntimeWarning: invalid value encountered in divide
+loading annotations into memory...
+Done (t=6.00s)
+creating index...
+index created!
+[2026-07-25 02:00:52] [INFO] rf-detr - [TierPPO] epoch=1/1 step=1/8 eta=0:00:05 | loss total=984.9262 classification=2.4696 bbox=0.9277 giou=1.5290 | optim learning_rate=3.000e-04 | perf iter_s=1.3680 data_time=13.3971s iteration_time=0.7310s | vram allocated=0.18GB reserved=0.24GB peak=0.22GB | routing depth=4.0000 mean_depth=4.0000 queries=202.0000 mean_queries=202.0000 | meta phase=rollout reward=1.0000 elapsed=14.1s
+[2026-07-25 02:00:52] [INFO] rf-detr - [TierPPO] epoch=1/1 step=2/8 eta=0:00:02 | loss total=846.5351 classification=2.8748 bbox=0.8875 giou=2.0586 | optim learning_rate=3.000e-04 | perf iter_s=4.7419 data_time=6.6990s iteration_time=0.4271s | vram allocated=0.18GB reserved=0.24GB peak=0.23GB | routing depth=3.0000 mean_depth=3.5000 queries=198.0000 mean_queries=200.0000 | meta phase=rollout reward=1.0000 elapsed=14.3s
+RuntimeWarning: invalid value encountered in divide
+[2026-07-25 02:00:52] [INFO] rf-detr - [TierPPO] epoch=1/1 step=3/8 eta=0:00:01 | loss total=881.1310 classification=2.8880 bbox=0.7907 giou=1.9762 | optim learning_rate=3.000e-04 | perf iter_s=6.7085 data_time=4.4664s iteration_time=0.3161s | vram allocated=0.18GB reserved=0.26GB peak=0.23GB | routing depth=4.0000 mean_depth=3.6667 queries=202.0000 mean_queries=200.6667 | meta phase=rollout reward=1.0000 elapsed=14.3s
+[2026-07-25 02:00:52] [INFO] rf-detr - [TierPPO] epoch=1/1 step=4/8 eta=0:00:01 | loss total=866.6944 classification=2.6626 bbox=0.6434 giou=1.6146 | optim learning_rate=3.000e-04 | perf iter_s=7.8265 data_time=3.3499s iteration_time=0.2594s | vram allocated=0.18GB reserved=0.26GB peak=0.23GB | routing depth=2.0000 mean_depth=3.2500 queries=274.0000 mean_queries=219.0000 | meta phase=rollout reward=1.0000 elapsed=14.4s
+[2026-07-25 02:00:52] [INFO] rf-detr - [TierPPO] epoch=1/1 step=5/8 eta=0:00:00 | loss total=854.5703 classification=2.4215 bbox=0.6121 giou=1.5843 | optim learning_rate=3.000e-04 | perf iter_s=8.6889 data_time=2.6801s iteration_time=0.2240s | vram allocated=0.19GB reserved=0.26GB peak=0.23GB | routing depth=2.0000 mean_depth=3.0000 queries=274.0000 mean_queries=230.0000 | meta phase=rollout reward=1.0000 elapsed=14.5s
+[2026-07-25 02:00:52] [INFO] rf-detr - [TierPPO] epoch=1/1 step=6/8 eta=0:00:00 | loss total=879.1964 classification=2.2396 bbox=0.5802 giou=1.4163 | optim learning_rate=3.000e-04 | perf iter_s=8.9848 data_time=2.2336s iteration_time=0.2026s | vram allocated=0.19GB reserved=0.26GB peak=0.24GB | routing depth=4.0000 mean_depth=3.1667 queries=202.0000 mean_queries=225.3333 | meta phase=rollout reward=1.0000 elapsed=14.6s
+[2026-07-25 02:00:52] [INFO] rf-detr - [TierPPO] epoch=1/1 step=7/8 eta=0:00:00 | loss total=905.6004 classification=2.2493 bbox=0.5205 giou=1.4361 | optim learning_rate=3.000e-04 | perf iter_s=9.4574 data_time=1.9146s iteration_time=0.1853s | vram allocated=0.19GB reserved=0.26GB peak=0.24GB | routing depth=3.0000 mean_depth=3.1429 queries=276.0000 mean_queries=232.5714 | meta phase=rollout reward=1.0000 elapsed=14.7s
+[2026-07-25 02:00:52] [INFO] rf-detr - [TierPPO] epoch=1/1 step=8/8 eta=0:00:00 | loss total=929.9620 classification=2.2959 bbox=0.6032 giou=1.3426 | optim learning_rate=3.000e-04 | perf iter_s=9.8128 data_time=1.6754s iteration_time=0.1723s | vram allocated=0.19GB reserved=0.28GB peak=0.24GB | routing depth=3.0000 mean_depth=3.1250 queries=276.0000 mean_queries=238.0000 | meta phase=rollout reward=1.0000 elapsed=14.8s
+[2026-07-25 02:00:59] [INFO] rf-detr - [TierPPO-update] epoch=1/1 step=1/2 eta=0:00:00 | loss total=4.6588 ppo=4.4071 complexity=0.5001 collapse=0.0017 | optim learning_rate=3.000e-04 gradient_norm=36.2872 | perf iter_s=3.4028 data_time=0.0075s iteration_time=0.2939s | vram allocated=0.28GB reserved=0.36GB peak=0.30GB | meta phase=policy-update elapsed=0.3s
+[2026-07-25 02:00:59] [INFO] rf-detr - [TierPPO-update] epoch=1/1 step=2/2 eta=0:00:00 | loss total=4.8054 ppo=4.6494 complexity=0.3088 collapse=0.0016 | optim learning_rate=3.000e-04 gradient_norm=44.4410 | perf iter_s=55.7461 data_time=0.0042s iteration_time=0.1516s | vram allocated=0.28GB reserved=0.39GB peak=0.34GB | meta phase=policy-update elapsed=0.3s
+[2026-07-25 02:00:59] [INFO] rf-detr - 
+TierPPO epoch 1/1 summary
++--------------------------+----------------------------------------------------------+
+| metric                   | value                                                    |
++--------------------------+----------------------------------------------------------+
+| selected detection total | 929.9620                                                 |
+| selected classification  | 2.2959                                                   |
+| selected bbox            | 0.6032                                                   |
+| selected GIoU            | 1.3426                                                   |
+| reward mean              | 1.0000                                                   |
+| PPO loss mean            | 4.6494                                                   |
+| gradient norm            | 44.4410                                                  |
+| tier distribution        | {'0': 2, '1': 3, '2': 3}                                 |
+| pair distribution        | {'d2_q274': 2, 'd3_q198': 1, 'd3_q276': 2, 'd4_q202': 3} |
++--------------------------+----------------------------------------------------------+
+{
+  "status": "completed",
+  "mode": "tier_ppo",
+  "training_precision": "fp32",
+  "detector_artifact_hash": "749ff6071828aaffac63e204c4f4135ed3d6cdae4d702e086c360edc3b5768c8",
+  "catalog_hashes": [
+    "01352aa8f8a2cedef480e9ec29a6ecc5399a0e69241efac1151a8445106f6e4c"
+  ],
+  "latest_checkpoint": "C:\\Users\\Ardeon\\Documents\\PMDETR\\Outputs\\calib_reuse_run\\20260724T175920Z\\tier_ppo_ep1\\rlupdate\\tier_ppo\\medium\\2026-07-25_02\\tier_ppo_latest.pth",
+  "training_best_router_artifact": "C:\\Users\\Ardeon\\Documents\\PMDETR\\Outputs\\calib_reuse_run\\20260724T175920Z\\tier_ppo_ep1\\rlupdate\\tier_ppo\\medium\\2026-07-25_02\\tier_router_training_best.pt",
+  "best_training_catalog_reward": 1.0,
+  "reward_mean": 1.0,
+  "task_delta_mean": 0.0,
+  "quality_score_mean": 1.0,
+  "latency_score_mean": 0.7732739076018333,
+  "selected_detection_total_mean": 929.9619903564453,
+  "selected_classification_loss_mean": 2.295918181538582,
+  "selected_bbox_loss_mean": 0.6032404955476522,
+  "selected_giou_loss_mean": 1.342609941959381,
+  "tier_distribution": {
+    "0": 2,
+    "1": 3,
+    "2": 3
+  },
+  "pair_distribution": {
+    "d2_q274": 2,
+    "d3_q198": 1,
+    "d3_q276": 2,
+    "d4_q202": 3
+  },
+  "route_distribution": {
+    "accuracy": 6,
+    "latency": 2
+  },
+  "fallback_count": 0,
+  "loss_mean": 4.805402517318726,
+  "ppo_loss_mean": 4.649393796920776,
+  "complexity_loss_mean": 0.30876685306429863,
+  "collapse_penalty": 0.001625365694053471,
+  "gradient_norm": 44.44102478027344,
+  "gradient_norm_mean": 40.36410140991211,
+  "git_commit": "ee4e87907ed80ca3d5e3c10e172d9890bd74e5e0"
+}
