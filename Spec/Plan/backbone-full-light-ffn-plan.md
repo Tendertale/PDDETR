@@ -1,6 +1,6 @@
 # Backbone Full/Light FFN 动态路由 — 详细执行计划
 
-状态：待执行  
+状态：实现中（P0 微剖析 + Fixed-Light + Dynamic Top-1 原型已可 smoke）  
 日期：2026-07-25  
 范围：仅 DINOv2 backbone 的 FFN 路径；**不改 Decoder**；本期 **不接入 CCM**、**不做全网格 Quality/Latency 标定**。
 
