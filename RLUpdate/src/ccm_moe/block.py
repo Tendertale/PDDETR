@@ -76,22 +76,18 @@ class CcmEsMoEBlock(nn.Module):
             raise ValueError(f"expected [B,{self.channels},H,W], got {tuple(x.shape)}")
 
         route = self.router(x, top_k=self.top_k)
-        batch = x.shape[0]
         mixed = x.new_zeros(x.shape)
 
-        # Dense Top-K combine：CCM 特征图小，实现简单且 batch=1 友好。
+        # Dispatch only the samples that selected each expert.  Besides avoiding
+        # needless kernels, index_add keeps the original dense weighted result.
         for expert_index, expert in enumerate(self.experts):
-            expert_out = expert(x)
-            # weights for this expert across batch slots where it was selected
-            slot_mask = route.topk_indices.eq(expert_index)  # [B, K]
-            if not slot_mask.any():
-                # Still run expert under training so unused params get zero grads
-                # via multiply-by-zero path only when never selected: skip ok for
-                # non-DDP single-GPU CCM; for stability always accumulate 0 * out.
-                mixed = mixed + expert_out * 0.0
+            selected_batch, selected_slot = torch.where(route.topk_indices.eq(expert_index))
+            if selected_batch.numel() == 0:
                 continue
-            weight = (route.topk_weights * slot_mask.to(route.topk_weights.dtype)).sum(dim=1)
-            mixed = mixed + expert_out * weight.view(batch, 1, 1, 1)
+            expert_output = expert(x.index_select(0, selected_batch))
+            weights = route.topk_weights[selected_batch, selected_slot]
+            contribution = expert_output * weights.reshape(-1, 1, 1, 1)
+            mixed = mixed.index_add(0, selected_batch, contribution)
 
         if self.shared_expert is not None:
             mixed = mixed + self.shared_expert(x)
