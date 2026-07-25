@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 from transformers.activations import ACT2FN
 
@@ -79,20 +80,36 @@ class FullLightDynamicFFN(nn.Module):
         light_mlp_ratio: float = 2.0,
         hidden_act: str | Any = "gelu",
         router_noise_std: float = 0.0,
+        routing_group_size: int = 1,
+        router_temperature: float = 1.0,
     ) -> None:
         super().__init__()
         if light_mlp_ratio >= full_mlp_ratio:
             raise ValueError(
                 f"light_mlp_ratio ({light_mlp_ratio}) should be < full_mlp_ratio ({full_mlp_ratio})"
             )
+        if routing_group_size < 1:
+            raise ValueError(f"routing_group_size must be >= 1, got {routing_group_size}")
+        if router_temperature <= 0:
+            raise ValueError(f"router_temperature must be > 0, got {router_temperature}")
         self.hidden_size = int(hidden_size)
         self.full_mlp_ratio = float(full_mlp_ratio)
         self.light_mlp_ratio = float(light_mlp_ratio)
+        # Kept for checkpoint/call-site compatibility.  ST-Gumbel already
+        # supplies training-time exploration, so this prototype does not add
+        # independent Gaussian router noise on top of it.
         self.router_noise_std = float(router_noise_std)
+        self.routing_group_size = int(routing_group_size)
+        self.router_temperature = float(router_temperature)
         self.full = ScaledDinov2MLP(hidden_size, mlp_ratio=full_mlp_ratio, hidden_act=hidden_act)
         self.light = ScaledDinov2MLP(hidden_size, mlp_ratio=light_mlp_ratio, hidden_act=hidden_act)
         self.paths = nn.ModuleList([self.full, self.light])
         self.router = nn.Linear(self.hidden_size, 2)
+        # These are detached diagnostics, never part of the persisted model state.
+        self.last_image_path_indices: torch.Tensor | None = None
+        self.last_window_path_indices: torch.Tensor | None = None
+        self.last_router_logits: torch.Tensor | None = None
+        # Compatibility alias for callers of the original prototype.
         self.last_path_indices: torch.Tensor | None = None
 
     def reset_forward_counts(self) -> None:
@@ -117,26 +134,45 @@ class FullLightDynamicFFN(nn.Module):
     def forward(self, hidden_state: torch.Tensor) -> torch.Tensor:
         if hidden_state.dim() != 3:
             raise ValueError(f"expected [B,T,C], got {tuple(hidden_state.shape)}")
-        batch = hidden_state.shape[0]
-        pooled = hidden_state.mean(dim=1)
-        logits = self.router(pooled)
-        if self.training and self.router_noise_std > 0:
-            logits = logits + torch.randn_like(logits) * self.router_noise_std
-        # Top-1 (image-level)
-        path_indices = torch.argmax(logits, dim=-1)  # [B]
-        self.last_path_indices = path_indices.detach()
+        internal_batch = hidden_state.shape[0]
+        if internal_batch % self.routing_group_size != 0:
+            raise ValueError(
+                "internal batch must be divisible by routing_group_size: "
+                f"got {internal_batch} and {self.routing_group_size}"
+            )
+        image_batch = internal_batch // self.routing_group_size
+        pooled_windows = hidden_state.mean(dim=1)
+        pooled_images = pooled_windows.reshape(
+            image_batch, self.routing_group_size, self.hidden_size
+        ).mean(dim=1)
+        logits = self.router(pooled_images)
+        if self.training:
+            image_gate = F.gumbel_softmax(
+                logits,
+                tau=self.router_temperature,
+                hard=True,
+                dim=-1,
+            )
+        else:
+            image_path = logits.argmax(dim=-1)
+            image_gate = F.one_hot(image_path, num_classes=len(self.paths)).to(logits.dtype)
 
-        # Sparse dispatch: only invoke selected path modules.
+        image_path = image_gate.argmax(dim=-1)
+        window_gate = image_gate.repeat_interleave(self.routing_group_size, dim=0)
+        window_path = image_path.repeat_interleave(self.routing_group_size, dim=0)
+        self.last_image_path_indices = image_path.detach()
+        self.last_window_path_indices = window_path.detach()
+        self.last_router_logits = logits.detach()
+        self.last_path_indices = self.last_window_path_indices
+
+        # Hard gates keep forward execution sparse; ST-Gumbel preserves router gradients.
         output = hidden_state.new_empty(hidden_state.shape)
-        unique_paths = path_indices.unique()
-        for path_id in unique_paths.tolist():
-            path_id = int(path_id)
-            mask = path_indices == path_id
-            selected = hidden_state[mask]
-            output[mask] = self.paths[path_id](selected)
-        if unique_paths.numel() == 0:
-            # Should not happen; keep graph well-defined.
-            output = self.full(hidden_state) * 0.0
+        for path_id, expert in enumerate(self.paths):
+            mask = window_path == path_id
+            if not mask.any():
+                continue
+            selected_gate = window_gate[mask, path_id].reshape(-1, 1, 1)
+            output[mask] = expert(hidden_state[mask]) * selected_gate
         return output
 
 
@@ -246,6 +282,7 @@ def apply_dynamic_full_light_ffn(
             light_mlp_ratio=light_ratio,
             hidden_act="gelu",
             router_noise_std=router_noise_std,
+            routing_group_size=int(getattr(layers[idx], "num_windows", 1)) ** 2,
         )
         dyn = dyn.to(device=device, dtype=dtype)
         if copy_full_weights:

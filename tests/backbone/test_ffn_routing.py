@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 
+import pytest
 import torch
 
 from rfdetr.models.backbone.dinov2_with_windowed_attn import (
@@ -21,7 +22,9 @@ from rfdetr.models.backbone.ffn_routing import (
 )
 
 
-def _tiny(num_layers: int = 4) -> WindowedDinov2WithRegistersBackbone:
+def _tiny(
+    num_layers: int = 4, *, num_windows: int = 1
+) -> WindowedDinov2WithRegistersBackbone:
     config = WindowedDinov2WithRegistersConfig(
         image_size=32,
         patch_size=16,
@@ -33,7 +36,7 @@ def _tiny(num_layers: int = 4) -> WindowedDinov2WithRegistersBackbone:
         use_swiglu_ffn=False,
         out_features=[f"stage{num_layers}"],
         out_indices=[num_layers],
-        num_windows=1,
+        num_windows=num_windows,
         window_block_indexes=list(range(num_layers)),
     )
     return WindowedDinov2WithRegistersBackbone(config)
@@ -74,14 +77,84 @@ def test_dynamic_top1_sparse_eval() -> None:
 
 
 def test_dynamic_backward() -> None:
-    model = _tiny()
-    apply_dynamic_full_light_ffn(model, [3], light_scale=0.5)
-    model.train()
-    x = torch.randn(2, 3, 32, 32)
-    out = model(x)
-    loss = out.feature_maps[0].float().pow(2).mean()
+    dynamic = FullLightDynamicFFN(8, routing_group_size=4)
+    dynamic.train()
+    torch.manual_seed(0)
+    x = torch.randn(8, 3, 8)
+    loss = dynamic(x).float().pow(2).mean()
     loss.backward()
-    assert any(p.grad is not None for p in model.parameters() if p.requires_grad)
+    for parameter in (dynamic.router.weight, dynamic.router.bias):
+        assert parameter.grad is not None
+        assert torch.isfinite(parameter.grad).all()
+        assert parameter.grad.abs().sum() > 0
+
+
+def test_dynamic_bs1_executes_one_path_and_windows_share_image_decision() -> None:
+    dynamic = FullLightDynamicFFN(8, routing_group_size=4)
+    dynamic.eval()
+    dynamic.reset_forward_counts()
+    with torch.no_grad():
+        _ = dynamic(torch.randn(4, 3, 8))
+    full_count, light_count = dynamic.path_forward_counts()
+    assert full_count + light_count == 1
+    assert dynamic.last_image_path_indices is not None
+    assert dynamic.last_window_path_indices is not None
+    assert dynamic.last_image_path_indices.shape == (1,)
+    assert torch.equal(
+        dynamic.last_window_path_indices,
+        dynamic.last_image_path_indices.repeat_interleave(4),
+    )
+
+
+def test_dynamic_two_images_may_use_different_paths() -> None:
+    dynamic = FullLightDynamicFFN(4, routing_group_size=4)
+    dynamic.eval()
+    with torch.no_grad():
+        dynamic.router.weight.zero_()
+        dynamic.router.weight[0, 0] = -1.0
+        dynamic.router.weight[1, 0] = 1.0
+        dynamic.router.bias.zero_()
+    first_image = -torch.ones(4, 2, 4)
+    second_image = torch.ones(4, 2, 4)
+    with torch.no_grad():
+        _ = dynamic(torch.cat((first_image, second_image), dim=0))
+    assert torch.equal(dynamic.last_image_path_indices, torch.tensor([0, 1]))
+    assert torch.equal(dynamic.last_window_path_indices, torch.tensor([0, 0, 0, 0, 1, 1, 1, 1]))
+
+
+def test_dynamic_eval_is_deterministic() -> None:
+    dynamic = FullLightDynamicFFN(8, routing_group_size=4)
+    dynamic.eval()
+    x = torch.randn(8, 3, 8)
+    with torch.no_grad():
+        _ = dynamic(x)
+        first = dynamic.last_window_path_indices.clone()
+        _ = dynamic(x)
+    assert torch.equal(first, dynamic.last_window_path_indices)
+
+
+def test_dynamic_rejects_invalid_window_group() -> None:
+    dynamic = FullLightDynamicFFN(8, routing_group_size=4)
+    with pytest.raises(ValueError, match="divisible"):
+        dynamic(torch.randn(3, 2, 8))
+
+
+def test_dynamic_full_matches_baseline() -> None:
+    baseline = _tiny()
+    dynamic = copy.deepcopy(baseline)
+    apply_dynamic_full_light_ffn(dynamic, [3], light_scale=0.5)
+    dynamic_mlp = get_vit_encoder_layers(dynamic)[3].mlp
+    assert isinstance(dynamic_mlp, FullLightDynamicFFN)
+    with torch.no_grad():
+        dynamic_mlp.router.weight.zero_()
+        dynamic_mlp.router.bias.copy_(torch.tensor([10.0, -10.0]))
+    x = torch.randn(1, 3, 32, 32)
+    baseline.eval()
+    dynamic.eval()
+    with torch.no_grad():
+        expected = baseline(x).feature_maps[0]
+        actual = dynamic(x).feature_maps[0]
+    torch.testing.assert_close(actual, expected)
 
 
 def test_profile_smoke() -> None:

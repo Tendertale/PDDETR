@@ -51,7 +51,7 @@ def build_tiny_backbone(num_layers: int = 4) -> WindowedDinov2WithRegistersBackb
         use_swiglu_ffn=False,
         out_features=[f"stage{num_layers}"],
         out_indices=[num_layers],
-        num_windows=1,
+        num_windows=2,
         window_block_indexes=list(range(num_layers)),
         apply_layernorm=True,
         reshape_hidden_states=True,
@@ -93,6 +93,16 @@ def main() -> int:
     replaced = apply_fixed_light_ffn(fixed, candidate, light_scale=0.5)
     n_maps_l, shape_l = _forward_ok(fixed, x)
     assert shape_l == shape, f"Fixed-Light shape mismatch {shape_l} vs {shape}"
+    with torch.no_grad():
+        fixed_fmap = fixed(x).feature_maps[0]
+    if (
+        not torch.isfinite(fixed_fmap).all()
+        or fixed_fmap.dtype != x.dtype
+        or fixed_fmap.device != x.device
+    ):
+        raise RuntimeError(
+            "Fixed-Light output must be finite and preserve input dtype/device"
+        )
     print(f"[smoke] Fixed-Light forward ok layers={replaced} shape={shape_l}")
 
     # Param count signal (not wall-clock proof on CPU micro models)
@@ -131,26 +141,75 @@ def main() -> int:
         other = light_c if full_c == 1 else full_c
         if other != 0:
             raise RuntimeError(f"Non-selected path executed at layer {idx}")
+        if mlp.last_image_path_indices is None or mlp.last_window_path_indices is None:
+            raise RuntimeError(f"Layer {idx} did not record routing diagnostics")
+        if not torch.equal(
+            mlp.last_window_path_indices,
+            mlp.last_image_path_indices.repeat_interleave(4),
+        ):
+            raise RuntimeError(f"Layer {idx} did not share one decision across its four windows")
 
     n_maps_d, shape_d = _forward_ok(dynamic, x)
     assert shape_d == shape, f"Dynamic shape mismatch {shape_d} vs {shape}"
+    with torch.no_grad():
+        dynamic_fmap = dynamic(x).feature_maps[0]
+        first_paths = {
+            idx: layers[idx].mlp.last_window_path_indices.clone()
+            for idx in dyn_layers
+        }
+        repeated_fmap = dynamic(x).feature_maps[0]
+    if (
+        not torch.isfinite(dynamic_fmap).all()
+        or dynamic_fmap.dtype != x.dtype
+        or dynamic_fmap.device != x.device
+    ):
+        raise RuntimeError(
+            "Dynamic output must be finite and preserve input dtype/device"
+        )
+    torch.testing.assert_close(repeated_fmap, dynamic_fmap)
+    for idx in dyn_layers:
+        if not torch.equal(first_paths[idx], layers[idx].mlp.last_window_path_indices):
+            raise RuntimeError(f"Dynamic eval routing is not deterministic at layer {idx}")
     print(f"[smoke] Dynamic Top-1 forward ok layers={dyn_layers} shape={shape_d}")
 
-    # Train-step smoke: one backward through dynamic paths
+    # Integration check on the actual num_windows=2 tiny backbone: forcing Full
+    # must preserve the original backbone output exactly.
+    forced_full = copy.deepcopy(baseline)
+    forced_layers = apply_dynamic_full_light_ffn(
+        forced_full,
+        candidate,
+        light_scale=0.5,
+        router_noise_std=0.0,
+    )
+    for idx in forced_layers:
+        mlp = get_vit_encoder_layers(forced_full)[idx].mlp
+        assert isinstance(mlp, FullLightDynamicFFN)
+        with torch.no_grad():
+            mlp.router.weight.zero_()
+            mlp.router.bias.copy_(
+                torch.tensor([10.0, -10.0], device=device, dtype=mlp.router.bias.dtype)
+            )
+    forced_full.eval()
+    with torch.no_grad():
+        baseline_fmap = baseline(x).feature_maps[0]
+        forced_full_fmap = forced_full(x).feature_maps[0]
+    torch.testing.assert_close(forced_full_fmap, baseline_fmap)
+    print("[smoke] Dynamic forced-Full matches baseline for num_windows=2")
+
+    # Train-step smoke: ST-Gumbel must make the router itself learnable.
     dynamic.train()
     x_t = torch.randn(2, 3, 32, 32, device=device, requires_grad=False)
     out = dynamic(x_t)
     fmap = out.feature_maps[0]
     loss = fmap.float().pow(2).mean()
     loss.backward()
-    grad_ok = any(
-        p.grad is not None and p.grad.abs().sum() > 0
-        for p in dynamic.parameters()
-        if p.requires_grad
-    )
-    if not grad_ok:
-        raise RuntimeError("Dynamic FFN backward produced no gradients")
-    print(f"[smoke] Dynamic train backward ok loss={float(loss.detach()):.6f}")
+    for idx in dyn_layers:
+        mlp = layers[idx].mlp
+        assert isinstance(mlp, FullLightDynamicFFN)
+        for name, parameter in (("weight", mlp.router.weight), ("bias", mlp.router.bias)):
+            if parameter.grad is None or not torch.isfinite(parameter.grad).all() or parameter.grad.abs().sum() == 0:
+                raise RuntimeError(f"Dynamic router {name} has no finite non-zero gradient at layer {idx}")
+    print(f"[smoke] Dynamic router gradients ok loss={float(loss.detach()):.6f}")
 
     print("[smoke] PASS")
     return 0
