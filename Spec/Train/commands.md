@@ -8,6 +8,10 @@ smoke tests.
 
 - [`backbone-ffn-and-calib-reuse-guide.md`](backbone-ffn-and-calib-reuse-guide.md)
 
+**在另一台机器上 clone / 切分支 / 配环境 / 最小跑通**见：
+
+- [`multi-machine-setup.md`](multi-machine-setup.md)
+
 正式训练、质量标定和目标设备 Pair 测试必须使用 CUDA。项目的 `uv` 依赖已固定为
 官方 PyTorch CUDA 12.6 wheel；同步后先确认 GPU 可见：
 
