@@ -31,7 +31,16 @@ TRAIN_MODES = ("tier_ppo", "ccm_pretrain")
 DEFAULT_CONFIG_DIR = Path(__file__).resolve().parent / "defaults"
 OUTPUTS_ROOT = (Path.home() / "ComputerVision" / "OnTraining" / "VibeRDP" / "outputs" / "rlupdate").resolve()
 _ROUTE_NAMES = frozenset(route.value for route in ObjectiveRoute)
-_CCM_VARIANTS = frozenset({"baseline", "token_pool", "light_conv", "slim_dilated"})
+_CCM_VARIANTS = frozenset(
+    {
+        "baseline",
+        "token_pool",
+        "light_conv",
+        "slim_dilated",
+        "es_moe_light_conv",
+        "es_moe",
+    }
+)
 _COMPLEXITY_INPUT_SOURCES = frozenset({"flatten_token", "projector_p4"})
 
 

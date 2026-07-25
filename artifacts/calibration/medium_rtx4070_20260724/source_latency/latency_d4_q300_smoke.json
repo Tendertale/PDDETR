@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "kind": "latency_table",
+  "metadata": {
+    "model_size": "medium",
+    "detector_artifact_hash": "749ff6071828aaffac63e204c4f4135ed3d6cdae4d702e086c360edc3b5768c8",
+    "precision": "fp32",
+    "quantization_profile_hash": null,
+    "input_resolution": 576,
+    "device_fingerprint": "11cf50b918baf7e330946f6ad890813eec12a86614627932a30c4b9633e45d87",
+    "runtime_name": "pytorch",
+    "runtime_version": "2.6.0+cu126",
+    "batch_size": 1,
+    "warmup_iters": 5,
+    "measure_iters": 10,
+    "timing_scope": "model_forward"
+  },
+  "pairs": [
+    {
+      "depth": 4,
+      "query": 300,
+      "eval_latency_ms": 26.326949970098212,
+      "latency_ms_mean": 26.620029989862815,
+      "latency_ms_p50": 26.326949970098212,
+      "latency_ms_p95": 32.28673498088028,
+      "fps": 37.98389107495499
+    }
+  ],
+  "table_hash": "1166cbfe0a7311a7a2fad943e7ab156f5913481280d11a95129649a7a0929b48"
+}

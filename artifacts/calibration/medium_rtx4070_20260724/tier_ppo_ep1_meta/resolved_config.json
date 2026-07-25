@@ -1,0 +1,71 @@
+{
+  "mode": "tier_ppo",
+  "model": {
+    "size": "medium",
+    "base_detector_pth": "D:\\datasets\\WEIGHTS\\rf-detr-medium.pth",
+    "dec_layers": 4,
+    "num_queries": 300
+  },
+  "dataset": {
+    "file": "coco",
+    "dir": "D:\\datasets\\COCO2017"
+  },
+  "runtime": {
+    "device": "cuda",
+    "output_dir": "C:\\Users\\Ardeon\\Documents\\PMDETR\\Outputs\\calib_reuse_run\\20260724T175920Z\\tier_ppo_ep1\\rlupdate\\tier_ppo\\medium\\2026-07-25_02",
+    "num_workers": 2,
+    "seed": 42,
+    "dry_run": false,
+    "print_freq": 1
+  },
+  "tier_ppo": {
+    "catalog_paths": [
+      "C:\\Users\\Ardeon\\Documents\\PMDETR\\Outputs\\calib_reuse_run\\20260724T175920Z\\action_catalog.json"
+    ],
+    "routes": [
+      "accuracy",
+      "balanced",
+      "latency"
+    ],
+    "epochs": 1,
+    "rollout_steps": 8,
+    "minibatch_size": 4,
+    "learning_rate": 0.0003,
+    "quality_temperature": 0.1,
+    "image_quality_tolerance": 0.05,
+    "quality_penalty_coef": 2.0,
+    "complexity_loss_coef": 0.5,
+    "collapse_penalty_coef": 0.1,
+    "entropy_coef": 0.01,
+    "margin_threshold": 0.15,
+    "complexity_bypass_threshold": null,
+    "ccm_variant": "baseline",
+    "ccm_hidden_channels": null,
+    "complexity_input_source": "flatten_token",
+    "use_ccm": true,
+    "use_state_spatial_encoder": false,
+    "training_precision": "fp32"
+  },
+  "ccm_pretrain": {
+    "batch_size": 16,
+    "epochs": 50,
+    "learning_rate": 0.001,
+    "weight_decay": 0.0001,
+    "train_batches": null,
+    "val_batches": 200,
+    "swap_test_interval": 5
+  },
+  "config_path": null,
+  "provenance": {
+    "git_commit": "ee4e87907ed80ca3d5e3c10e172d9890bd74e5e0",
+    "created_commit": false,
+    "commit_message": null,
+    "source": "commit-after-train",
+    "entrypoint": "RLUpdate.train",
+    "scope_path": "RLUpdate",
+    "tracked_paths": [],
+    "head_before": "ee4e87907ed80ca3d5e3c10e172d9890bd74e5e0",
+    "dry_run": false
+  },
+  "git_commit": "ee4e87907ed80ca3d5e3c10e172d9890bd74e5e0"
+}

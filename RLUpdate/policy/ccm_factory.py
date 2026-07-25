@@ -8,6 +8,15 @@ from RLUpdate.catalog.models import TIER_COUNT
 from RLUpdate.src.LightCCM import build_light_ccm
 from RLUpdate.src.complexity import CountingComplexityModule
 
+# 含 YOLO-Master 风格 ES-MoE 变体；别名 es_moe 与 es_moe_light_conv 等价。
+_LIGHT_DEFAULTS = {
+    "token_pool": 128,
+    "light_conv": 64,
+    "slim_dilated": 256,
+    "es_moe_light_conv": 64,
+    "es_moe": 64,
+}
+
 
 def build_existing_ccm(
     *,
@@ -15,11 +24,10 @@ def build_existing_ccm(
     variant: str,
     hidden_channels: int | None,
     use_ccm: bool,
+    num_experts: int = 4,
+    top_k: int = 2,
 ) -> nn.Module | None:
-    """构建既有 CCM，但不改变卷积、池化或预训练语义。
-
-    统一工厂可确保训练、评估和部署从相同配置重建 CCM，避免三处复制网络装配逻辑。
-    """
+    """构建 CCM（含 ES-MoE 变体），训练/评估/部署共用同一装配入口。"""
 
     if not use_ccm:
         return None
@@ -30,13 +38,16 @@ def build_existing_ccm(
             hidden_channels=int(hidden_channels) if hidden_channels is not None else max(64, int(feature_dim) // 2),
             num_buckets=TIER_COUNT,
         )
-    defaults = {"token_pool": 128, "light_conv": 64, "slim_dilated": 256}
-    if normalized not in defaults:
+    if normalized not in _LIGHT_DEFAULTS:
         raise ValueError(f"unsupported CCM variant: {variant}")
     return build_light_ccm(
         normalized,
         in_channels=int(feature_dim),
-        hidden_channels=int(hidden_channels) if hidden_channels is not None else defaults[normalized],
+        hidden_channels=int(hidden_channels) if hidden_channels is not None else _LIGHT_DEFAULTS[normalized],
         num_buckets=TIER_COUNT,
+        num_experts=num_experts,
+        top_k=top_k,
     )
+
+
 __all__ = ["build_existing_ccm"]

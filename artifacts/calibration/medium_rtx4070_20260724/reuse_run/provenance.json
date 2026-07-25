@@ -1,0 +1,42 @@
+{
+  "result_source": {
+    "script": "scripts/import_quality_csv_and_run_catalog_flow.py",
+    "quality_csv": "C:\\Users\\Ardeon\\Documents\\PMDETR\\标定数据\\Medium质量标定.csv",
+    "latency_table": "C:\\Users\\Ardeon\\Documents\\PMDETR\\Outputs\\local_rtx4070_medium\\latency_full_grid\\rtx4070_medium_latency_table.json",
+    "detector_weights": "D:\\datasets\\WEIGHTS\\rf-detr-medium.pth",
+    "purpose": "functional test: import prior calibration → QualityTable → Catalog",
+    "design_docs": [
+      "Spec/Plan/device-catalog-tier-routing-design.md",
+      "Spec/Train/commands.md"
+    ]
+  },
+  "git": {
+    "commit": "ee4e87907ed80ca3d5e3c10e172d9890bd74e5e0",
+    "branch": "plan/backbone-full-light-ffn",
+    "dirty": "yes"
+  },
+  "environment": {
+    "platform": "Windows-11-10.0.26100-SP0",
+    "python": "3.12.13",
+    "input_resolution_used": 576,
+    "latency_identity": {
+      "model_size": "medium",
+      "detector_artifact_hash": "749ff6071828aaffac63e204c4f4135ed3d6cdae4d702e086c360edc3b5768c8",
+      "precision": "fp32",
+      "input_resolution": 576
+    }
+  },
+  "output_dir": "C:\\Users\\Ardeon\\Documents\\PMDETR\\Outputs\\calib_reuse_run\\20260724T175920Z",
+  "created_utc": "20260724T175920Z",
+  "downstream": {
+    "tier_ppo_dry_run": "status=ready (see console)",
+    "tier_ppo_ep1": {
+      "status": "completed",
+      "epochs": 1,
+      "rollout_steps": 8,
+      "output_dir": "C:\\Users\\Ardeon\\Documents\\PMDETR\\Outputs\\calib_reuse_run\\20260724T175920Z\\tier_ppo_ep1",
+      "console_log": "C:\\Users\\Ardeon\\Documents\\PMDETR\\Outputs\\calib_reuse_run\\20260724T175920Z\\tier_ppo_ep1_console.log",
+      "note": "short functional run; not a full COCO academic result"
+    }
+  }
+}
