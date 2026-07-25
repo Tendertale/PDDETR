@@ -71,9 +71,22 @@ uv run python -m RLUpdate.evaluation.cli --detector C:\weights\rf-detr-medium.pt
 ## 7. Local smoke
 
 ```powershell
+uv run pytest tests/backbone/test_ffn_routing.py tests/ccm_moe/test_es_moe_block.py tests/ccm_moe/test_es_moe_ccm.py -q
+uv run python scripts/smoke_full_light_ffn.py
+uv run python scripts/smoke_ccm_sparse_moe.py
+
 uv run pytest tests/catalog tests/calibration tests/policy tests/runtime tests/train tests/evaluation tests/test_calibrate_quality.py tests/test_import_boundaries.py -q
 uv run python -m RLUpdate.train --mode tier_ppo --catalog-json C:\artifacts\action_catalog.json --model-size medium --dry-run
 ```
+
+Linux 服务器的固定实验口径、环境变量、日志目录，以及可复制的 tmux
+启动/查看/恢复命令见
+[`multi-machine-setup.md`](multi-machine-setup.md#5-linux-服务器实验配置)。
+
+注意：上述 Backbone/CCM Smoke 只证明路由梯度、窗口共享、稀疏调用和数值一致性。
+`scripts/run_full_light_ffn_pipeline.py` 仍是随机 tiny 模型；当前 `ccm_moe` 也未接入
+正式训练 CLI，因此这些命令不能替代 RF-DETR Medium + COCO val2017 的 AP 和
+wall-clock 对照实验。
 
 训练和学术评估不需要量化或部署工件；当前正式口径固定为 FP32。若后续需要打包到
 目标设备，再单独验证可选部署层：

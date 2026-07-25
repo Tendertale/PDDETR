@@ -8,6 +8,7 @@
 | `Plan/device-catalog-tier-routing-design.md` | 方法、工件图、代码设计约束和论文口径 |
 | `Plan/current.md` | 当前实施范围与非目标 |
 | `Plan/backbone-full-light-ffn-plan.md` | Backbone Full/Light FFN 实验决策树 |
+| `Plan/backbone-router-ccm-sparse-fix-plan.md` | Backbone Router 可学习性、图像级窗口共享与 CCM 真 Top-K 执行修复计划 |
 | `Train/commands.md` | 服务器标定、训练、评估和本地 smoke 命令 |
 | `Train/backbone-ffn-and-calib-reuse-guide.md` | 本次新增代码说明、环境、全流程命令与参数 |
 | `Train/multi-machine-setup.md` | 他机 git 拉取、环境与最小跑通操作手册 |
