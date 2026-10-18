@@ -84,6 +84,41 @@ def test_tier_config_locks_routes_batch_and_precision(tmp_path) -> None:
         RLBatchConfig(detector_rollout_batch_size=2)
 
 
+def test_tier_config_accepts_trained_backbone_and_ccm_artifacts(tmp_path) -> None:
+    parser = build_parser()
+    catalog = _catalog_file(tmp_path)
+    backbone = tmp_path / "backbone_modules.pth"
+    ccm = tmp_path / "ccm_pretrained.pth"
+    config = resolve_config(
+        parser.parse_args(
+            [
+                "--mode",
+                "tier_ppo",
+                "--model-size",
+                "medium",
+                "--catalog-json",
+                str(catalog),
+                "--backbone-modules-pth",
+                str(backbone),
+                "--ccm-variant",
+                "es_moe",
+                "--ccm-checkpoint-pth",
+                str(ccm),
+            ]
+        )
+    )
+    assert config.model.backbone_modules_pth == str(backbone.resolve())
+    assert config.tier_ppo.ccm_variant == "es_moe"
+    assert config.tier_ppo.ccm_checkpoint_pth == ccm.resolve()
+
+    with pytest.raises(ValueError, match="requires use_ccm"):
+        TierPPOConfig(
+            catalog_paths=(catalog,),
+            use_ccm=False,
+            ccm_checkpoint_pth=ccm,
+        )
+
+
 def test_old_modes_and_flags_are_argparse_errors() -> None:
     parser = build_parser()
     with pytest.raises(SystemExit):

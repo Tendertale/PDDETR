@@ -6,6 +6,7 @@ import pytest
 
 from RLUpdate.catalog.builder import (
     DEFAULT_ROUTE_CONFIGS,
+    _jump_boundary_keys,
     build_action_catalog,
     dominates,
     join_calibration_tables,
@@ -152,3 +153,53 @@ def test_catalog_is_deterministic_when_table_input_order_changes(tmp_path) -> No
     output_b = save_action_catalog(catalog_b, tmp_path / "b.json")
 
     assert output_a.read_bytes() == output_b.read_bytes()
+
+
+def test_jump_boundary_requires_nonlinear_step_and_save_vs_full() -> None:
+    # Full corner D1Q256=3.0ms. Absolute 0.45ms query step that still saves
+    # >=0.2ms vs full is retained; tiny noise and slower-than-full cliffs are not.
+    def _pair(depth: int, query: int, latency_ms: float) -> CatalogPair:
+        return CatalogPair(
+            key=PairKey(depth, query),
+            ap=0.5,
+            ap50=0.6,
+            ap75=0.47,
+            ap_drop=0.0,
+            latency_p50_ms=latency_ms,
+            latency_p95_ms=latency_ms * 1.1,
+            speedup_vs_reference=3.0 / latency_ms,
+            is_pareto=False,
+            is_jump_boundary=False,
+        )
+
+    pairs = {
+        PairKey(1, 64): _pair(1, 64, 1.00),
+        PairKey(1, 128): _pair(1, 128, 1.05),  # +0.05ms noise
+        PairKey(1, 192): _pair(1, 192, 1.50),  # +0.45ms absolute jump, saves vs full
+        PairKey(1, 256): _pair(1, 256, 3.00),  # full corner
+    }
+    jump_keys = _jump_boundary_keys(
+        pairs,
+        jump_latency_ratio=0.10,
+        jump_abs_delta_ms=0.2,
+        jump_min_save_ms=0.2,
+        full_pair_key=PairKey(1, 256),
+    )
+    assert jump_keys == {PairKey(1, 128), PairKey(1, 192)}
+
+    # Nonlinear but both sides slower than full-0.2 → not material.
+    pit = {
+        PairKey(1, 64): _pair(1, 64, 2.90),
+        PairKey(1, 128): _pair(1, 128, 3.50),
+        PairKey(1, 256): _pair(1, 256, 3.00),
+    }
+    assert (
+        _jump_boundary_keys(
+            pit,
+            jump_latency_ratio=0.10,
+            jump_abs_delta_ms=0.2,
+            jump_min_save_ms=0.2,
+            full_pair_key=PairKey(1, 256),
+        )
+        == set()
+    )

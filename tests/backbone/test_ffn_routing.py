@@ -6,6 +6,7 @@ import copy
 
 import pytest
 import torch
+from torch import nn
 
 from rfdetr.models.backbone.dinov2_with_windowed_attn import (
     WindowedDinov2WithRegistersBackbone,
@@ -48,6 +49,17 @@ def test_default_last_n_layers() -> None:
     assert default_last_n_layers(1, 2) == [0]
 
 
+def test_encoder_layer_lookup_supports_production_wrapper_depth() -> None:
+    class Wrapper(nn.Module):
+        def __init__(self, encoder: nn.Module) -> None:
+            super().__init__()
+            self.encoder = encoder
+
+    tiny = _tiny()
+    production_shape = Wrapper(Wrapper(tiny))
+    assert get_vit_encoder_layers(production_shape) is get_vit_encoder_layers(tiny)
+
+
 def test_fixed_light_reduces_mlp_width() -> None:
     model = _tiny()
     layers = get_vit_encoder_layers(model)
@@ -56,6 +68,29 @@ def test_fixed_light_reduces_mlp_width() -> None:
     after = layers[3].mlp.fc1.out_features
     assert isinstance(layers[3].mlp, ScaledDinov2MLP)
     assert after == max(1, before // 2) or after < before
+
+
+def test_light_path_uses_deterministic_compressed_pretrained_init() -> None:
+    model = _tiny()
+    original = get_vit_encoder_layers(model)[3].mlp
+    original_fc1 = original.fc1.weight.detach().clone()
+    original_fc2 = original.fc2.weight.detach().clone()
+    source_width = original_fc1.shape[0]
+
+    apply_dynamic_full_light_ffn(model, [3], light_scale=0.5)
+    dynamic = get_vit_encoder_layers(model)[3].mlp
+    assert isinstance(dynamic, FullLightDynamicFFN)
+    indices = torch.linspace(
+        0, source_width - 1, steps=dynamic.light.hidden_features
+    ).round().long()
+    torch.testing.assert_close(
+        dynamic.light.fc1.weight,
+        original_fc1.index_select(0, indices),
+    )
+    torch.testing.assert_close(
+        dynamic.light.fc2.weight,
+        original_fc2.index_select(1, indices),
+    )
 
 
 def test_dynamic_top1_sparse_eval() -> None:
@@ -131,6 +166,16 @@ def test_dynamic_eval_is_deterministic() -> None:
         first = dynamic.last_window_path_indices.clone()
         _ = dynamic(x)
     assert torch.equal(first, dynamic.last_window_path_indices)
+
+
+def test_dynamic_eval_autocast_preserves_input_dtype() -> None:
+    """Validation keeps FP32 residual-stream tensors around BF16 FFN kernels."""
+    dynamic = FullLightDynamicFFN(8, routing_group_size=4)
+    dynamic.eval()
+    x = torch.randn(4, 3, 8, dtype=torch.float32)
+    with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16):
+        output = dynamic(x)
+    assert output.dtype == x.dtype
 
 
 def test_dynamic_rejects_invalid_window_group() -> None:

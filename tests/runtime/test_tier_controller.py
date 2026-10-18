@@ -4,6 +4,7 @@ import pytest
 import torch
 
 from RLUpdate.catalog.models import ObjectiveRoute
+from RLUpdate.policy.router import TierInferencePolicy, TierRouter
 from RLUpdate.policy.tier_agent import TierPPOAgent
 from RLUpdate.runtime.controller import TierPairController
 from tests.policy.test_tier_agent import _catalog
@@ -62,3 +63,38 @@ def test_same_tier_can_resolve_to_different_device_pairs() -> None:
 def test_controller_rejects_batch_reallocation() -> None:
     with pytest.raises(ValueError, match="batch_size=1"):
         _controller().get_action(torch.ones((2, 4, 2, 2)), deterministic=True)
+
+
+def test_inference_controller_does_not_materialize_training_catalog_context(monkeypatch) -> None:
+    router = TierRouter(feature_dim=4, hidden_dim=8)
+    controller = TierPairController(
+        agent=TierInferencePolicy(router).eval(),
+        catalog=_catalog(shifted=False),
+        route=ObjectiveRoute.BALANCED,
+    ).eval()
+    monkeypatch.setattr(
+        "RLUpdate.runtime.controller.build_catalog_context",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("training context must not be built")),
+    )
+
+    action, _, _, _ = controller.get_action(torch.ones((1, 4, 2, 2)), deterministic=True)
+
+    assert action["executed_tier"].shape == (1,)
+
+
+def test_inference_policy_deterministic_path_skips_categorical_distribution(monkeypatch) -> None:
+    policy = TierInferencePolicy(TierRouter(feature_dim=4, hidden_dim=8)).eval()
+    with torch.no_grad():
+        policy.router.actor.weight.zero_()
+        policy.router.actor.bias.copy_(torch.tensor([0.0, 3.0, 0.0, 0.0]))
+    monkeypatch.setattr(
+        TierInferencePolicy,
+        "_distribution",
+        staticmethod(lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("distribution must not be built"))),
+    )
+
+    output = policy.get_action(torch.ones((1, 4, 2, 2)), deterministic=True)
+
+    assert output.tier.item() == 1
+    assert output.log_prob.item() == 0.0
+    assert output.entropy.item() == 0.0
