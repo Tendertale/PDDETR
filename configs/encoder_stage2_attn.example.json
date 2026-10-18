@@ -1,0 +1,127 @@
+{
+  "action": "run-all",
+  "model_checkpoint": "weights/rf-detr-medium.pth",
+  "stage1_checkpoint": "runs/stage1/stage1_dense_recovered.pth",
+  "output_dir": "runs/stage2_attn_example",
+  "attention_lut_path": "runs/stage2_attn_example/attn_width_lut.json",
+  "coco_root": "data/coco2017",
+  "seed": 20261017,
+  "model": {
+    "family": "rfdetr_medium",
+    "encoder": "dinov2_small",
+    "resolution": 576,
+    "fixed_heads": true,
+    "prune_qk": true,
+    "prune_v": true,
+    "preserve_four_outputs": true,
+    "preserve_projector": true,
+    "preserve_decoder": true
+  },
+  "runtime": {
+    "device": "cpu",
+    "precision": "FP32",
+    "allow_tf32": false,
+    "cudnn_benchmark": false
+  },
+  "training_data": {
+    "split": "train2017",
+    "shuffle": true,
+    "transform": "repository_square_resize_div_64_train",
+    "num_workers": 2
+  },
+  "teacher": {
+    "checkpoint": "same_as_model_checkpoint",
+    "mode": "eval",
+    "no_grad": true,
+    "feature_taps": "actual_four_encoder_outputs",
+    "feature_loss": "relative_mse",
+    "feature_eps": 1E-06,
+    "fg_weight": 2.0
+  },
+  "lut_profile_attention": {
+    "batch_size": 16,
+    "width_start": 64,
+    "width_end": 16,
+    "width_step": 4,
+    "rounds": 3,
+    "warmup_per_point": 20,
+    "measurements_per_point": 100,
+    "crossed_order": true,
+    "save_raw_samples": true,
+    "seed": 20261017
+  },
+  "calibration": {
+    "images": 512,
+    "seed": 20261017,
+    "batch_size_activations": 16,
+    "student_mode": "eval",
+    "stability_check": true
+  },
+  "scoring": {
+    "qk_score": "snp_fast",
+    "qk_rank_policy": "vbmf",
+    "v_score": "snp_residual"
+  },
+  "allocation": {
+    "gamma": 1.0,
+    "group_channels_per_head": 4,
+    "min_qk_width": 16,
+    "min_v_width": 16,
+    "budget_source": "stage1_checkpoint_B_remaining",
+    "plan_choice": "objective"
+  },
+  "densify": {
+    "qk_scale_policy": "preserve_original_temperature",
+    "strict_reload": true,
+    "compare_masked_and_dense": true
+  },
+  "recovery": {
+    "enabled": true,
+    "epochs": 10,
+    "batch_size": 16,
+    "grad_accum_steps": 1,
+    "trainable_scope": "encoder_decoder",
+    "lr_decoder": 1E-05,
+    "student_mode": "train",
+    "optimizer": "AdamW",
+    "lr_encoder": 1.5E-04,
+    "weight_decay": 0.0001,
+    "layer_decay": 0.8,
+    "component_decay": 0.7,
+    "betas": [0.9, 0.999],
+    "eps": 1E-08,
+    "amsgrad": false,
+    "schedule": "cosine",
+    "warmup_epochs": 0,
+    "warmup_steps": 500,
+    "clip_max_norm": 0.1,
+    "lambda_feature_recovery": 1.0,
+    "freeze_structure": true
+  },
+  "evaluation": {
+    "dataset": "val2017",
+    "image_limit": 0,
+    "epoch_checkpoints": [5, 8, 10],
+    "metrics": ["AP", "AP50", "AP75", "APS", "APM", "APL"],
+    "ap_scale": "0_to_100",
+    "max_absolute_ap_drop": null
+  },
+  "latency": {
+    "models": [
+      {"label": "source", "kind": "source"},
+      {"label": "stage1", "kind": "stage1", "checkpoint": "runs/stage1/stage1_dense_recovered.pth"},
+      {"label": "stage2", "kind": "stage2", "checkpoint": "runs/stage2_attn_example/stage2_dense_recovered.pth"}
+    ],
+    "batch_sizes": [1, 16],
+    "image_count": 64,
+    "warmup": 5,
+    "rounds": 3,
+    "measurements": 100
+  },
+  "logging": {
+    "print_every_prune_round": true,
+    "print_selected_channel_scores": true,
+    "save_all_candidate_scores": true,
+    "save_raw_lut_samples": true
+  }
+}

@@ -34,8 +34,9 @@ def load_sparse_pair_test_settings(path: str | Path) -> tuple[Path, dict[str, ob
     if root.get("artifact_type") != SETTINGS_ARTIFACT_TYPE:
         raise ValueError(f"settings artifact_type must be {SETTINGS_ARTIFACT_TYPE!r}")
     execution = require_mapping(root.get("execution"), "settings.execution")
-    if execution.get("precision") != "fp32" or execution.get("batch_size") != 1:
-        raise ValueError("sparse Pair testing requires fp32 and batch_size=1")
+    batch_size = execution.get("batch_size")
+    if execution.get("precision") != "fp32" or not isinstance(batch_size, int) or batch_size < 1:
+        raise ValueError("sparse Pair testing requires fp32 and a positive integer batch_size")
     action_space = require_mapping(root.get("action_space"), "settings.action_space")
     action_path = Path(str(action_space.get("path", ""))).expanduser().resolve()
     if not action_path.is_file() or sha256_file(action_path) != str(action_space.get("sha256", "")):
