@@ -1,5 +1,9 @@
 # PMDETR terminology
 
+Only `AGENTS.md` and `current.md` are maintained day to day (current also holds recent history and next steps; no separate ledger or execution specs). This file is an on-demand terminology reference. `Spec/Archive/` and `实验结果/归档/` are retention-only and not loaded by default. No hash verification is configured.
+
+The current mainline is **Encoder structured pruning** of RF-DETR's DINOv2 Small encoder: stage 1 prunes MLP hidden channels with in-training EMA scores under a param/latency LUT budget (implemented and run 20261014, see `current.md`); stage 2 prunes paired QK and independent V (pending). Entry point `scripts/run_encoder_stage1.py`; improvement basis in `Spec/Project/Stage1改进指令_20261014.md`. The terms below describe the existing Decoder routing module (a separate workline).
+
 ## Core terms
 
 - **PairKey**: one fixed decoder configuration `(D,Q)`.
@@ -23,7 +27,7 @@
   controller; targets belong only to criterion/COCO metric code.
 - Deployment contains detector, RouterArtifact, ActionCatalog and Manifest. It
   has no Critic, reward, optimizer, rollout buffer or COCO evaluator.
-- Any detector hash, precision, input resolution, post-processing, runtime or
+- Any detector version/weights, precision, input resolution, post-processing, runtime or
   quantization-profile change invalidates the relevant calibration artifact.
 
 ## Metric vocabulary

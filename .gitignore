@@ -2,6 +2,28 @@ claude.md
 agents.md
 .codex/
 .agents/
+.analysis/
+.devin/
+.dsh-probe/
+.idea/
+.vscode/
+.windsurf/
+.windsurf-workspace/
+.claude-workspace/
+.claude-project/
+.pytest_cache/
+.pytest_cache/
+.remote_patches/
+.remote_patches_backup/
+.review_tmp_encoder_motivation/
+.tmp_encoder_motivation/
+.tmp_stage2_check/
+.venv/
+pytest-of-ArdeonWork/
+figures/
+标定数据/
+实验结果/
+outputs/
 experiments/
 .claude/
 outputs/
@@ -10,7 +32,6 @@ medium/
 *.pth
 *.pt
 *.onnx
-.pytest_cache/
 __pycache__/
 *.pyc
 *.egg-info/
@@ -20,4 +41,8 @@ __pycache__/
 VibeRDP.zip
 scripts/schedule_train.sh
 AGENTS.md
-Outpus/
+Outputs/
+.remote_patch/
+# Keep the repository-wide project constraints under version control.
+!/AGENTS.md
+.analysis/june_latency_inventory.json
