@@ -359,6 +359,8 @@ class Dinov2WithRegistersSelfAttention(nn.Module):
         self.num_attention_heads = config.num_attention_heads
         self.attention_head_size = int(config.hidden_size / config.num_attention_heads)
         self.all_head_size = self.num_attention_heads * self.attention_head_size
+        self.qk_head_size = self.attention_head_size
+        self.value_head_size = self.attention_head_size
 
         self.query = nn.Linear(config.hidden_size, self.all_head_size, bias=config.qkv_bias)
         self.key = nn.Linear(config.hidden_size, self.all_head_size, bias=config.qkv_bias)
@@ -366,8 +368,8 @@ class Dinov2WithRegistersSelfAttention(nn.Module):
 
         self.dropout = nn.Dropout(config.attention_probs_dropout_prob)
 
-    def transpose_for_scores(self, x: torch.Tensor) -> torch.Tensor:
-        new_x_shape = x.size()[:-1] + (self.num_attention_heads, self.attention_head_size)
+    def transpose_for_scores(self, x: torch.Tensor, head_size: int) -> torch.Tensor:
+        new_x_shape = x.size()[:-1] + (self.num_attention_heads, head_size)
         x = x.view(new_x_shape)
         return x.permute(0, 2, 1, 3)
 
@@ -376,14 +378,14 @@ class Dinov2WithRegistersSelfAttention(nn.Module):
     ) -> Union[Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor]]:
         mixed_query_layer = self.query(hidden_states)
 
-        key_layer = self.transpose_for_scores(self.key(hidden_states))
-        value_layer = self.transpose_for_scores(self.value(hidden_states))
-        query_layer = self.transpose_for_scores(mixed_query_layer)
+        key_layer = self.transpose_for_scores(self.key(hidden_states), self.qk_head_size)
+        value_layer = self.transpose_for_scores(self.value(hidden_states), self.value_head_size)
+        query_layer = self.transpose_for_scores(mixed_query_layer, self.qk_head_size)
 
         # Take the dot product between "query" and "key" to get the raw attention scores.
         attention_scores = torch.matmul(query_layer, key_layer.transpose(-1, -2))
 
-        attention_scores = attention_scores / math.sqrt(self.attention_head_size)
+        attention_scores = attention_scores / math.sqrt(self.qk_head_size)
 
         # Normalize the attention scores to probabilities.
         attention_probs = nn.functional.softmax(attention_scores, dim=-1)
@@ -427,9 +429,9 @@ class Dinov2WithRegistersSdpaSelfAttention(Dinov2WithRegistersSelfAttention):
 
         mixed_query_layer = self.query(hidden_states)
 
-        key_layer = self.transpose_for_scores(self.key(hidden_states))
-        value_layer = self.transpose_for_scores(self.value(hidden_states))
-        query_layer = self.transpose_for_scores(mixed_query_layer)
+        key_layer = self.transpose_for_scores(self.key(hidden_states), self.qk_head_size)
+        value_layer = self.transpose_for_scores(self.value(hidden_states), self.value_head_size)
+        query_layer = self.transpose_for_scores(mixed_query_layer, self.qk_head_size)
 
         context_layer = torch.nn.functional.scaled_dot_product_attention(
             query_layer,
@@ -438,7 +440,7 @@ class Dinov2WithRegistersSdpaSelfAttention(Dinov2WithRegistersSelfAttention):
             head_mask,
             self.attention_probs_dropout_prob if self.training else 0.0,
             is_causal=False,
-            scale=None,
+            scale=self.qk_head_size ** -0.5,
         )
 
         context_layer = context_layer.permute(0, 2, 1, 3).contiguous()
@@ -476,6 +478,13 @@ class Dinov2WithRegistersAttention(nn.Module):
     def prune_heads(self, heads: Set[int]) -> None:
         if len(heads) == 0:
             return
+        if getattr(self, "_structured_pruned", False):
+            raise ValueError("Use encoder_pruning.prune_encoder after structured pruning")
+        if (
+            self.attention.qk_head_size != self.attention.attention_head_size
+            or self.attention.value_head_size != self.attention.attention_head_size
+        ):
+            raise ValueError("Use encoder_pruning.prune_encoder after QK/V widths diverge")
         heads, index = find_pruneable_heads_and_indices(
             heads, self.attention.num_attention_heads, self.attention.attention_head_size, self.pruned_heads
         )

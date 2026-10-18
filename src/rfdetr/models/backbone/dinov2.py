@@ -93,6 +93,7 @@ class DinoV2(nn.Module):
 
             dino_config["return_dict"] = False
             dino_config["out_features"] = [f"stage{i}" for i in out_feature_indexes]
+            dino_config["out_indices"] = list(out_feature_indexes)
 
             implied_resolution = positional_encoding_size * patch_size
 

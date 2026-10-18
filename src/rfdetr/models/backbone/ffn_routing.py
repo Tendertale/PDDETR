@@ -61,6 +61,34 @@ class ScaledDinov2MLP(nn.Module):
     def reset_forward_count(self) -> None:
         self.forward_count = 0
 
+    def load_compressed_from_mlp(self, mlp: nn.Module) -> None:
+        """Initialize a narrower MLP from evenly sampled hidden channels.
+
+        The input/output dimensions stay unchanged.  Sampling across the full
+        hidden width gives Fixed-Light and Dynamic-Light a deterministic warm
+        start instead of discarding the detector's pretrained FFN completely.
+        """
+        if not (hasattr(mlp, "fc1") and hasattr(mlp, "fc2")):
+            return
+        source_width = int(mlp.fc1.weight.shape[0])
+        if (
+            int(mlp.fc1.weight.shape[1]) != self.hidden_size
+            or int(mlp.fc2.weight.shape[0]) != self.hidden_size
+            or int(mlp.fc2.weight.shape[1]) != source_width
+        ):
+            return
+        indices = torch.linspace(
+            0,
+            source_width - 1,
+            steps=self.hidden_features,
+            device=mlp.fc1.weight.device,
+        ).round().long()
+        with torch.no_grad():
+            self.fc1.weight.copy_(mlp.fc1.weight.index_select(0, indices))
+            self.fc1.bias.copy_(mlp.fc1.bias.index_select(0, indices))
+            self.fc2.weight.copy_(mlp.fc2.weight.index_select(1, indices))
+            self.fc2.bias.copy_(mlp.fc2.bias)
+
 
 class FullLightDynamicFFN(nn.Module):
     """Top-1 sparse Full/Light FFN (image-level router, batch-friendly loop).
@@ -131,6 +159,10 @@ class FullLightDynamicFFN(nn.Module):
             self.full.fc2.weight.copy_(mlp.fc2.weight)
             self.full.fc2.bias.copy_(mlp.fc2.bias)
 
+    def load_light_from_mlp(self, mlp: nn.Module) -> None:
+        """Warm-start the Light path from a compressed view of the original FFN."""
+        self.light.load_compressed_from_mlp(mlp)
+
     def forward(self, hidden_state: torch.Tensor) -> torch.Tensor:
         if hidden_state.dim() != 3:
             raise ValueError(f"expected [B,T,C], got {tuple(hidden_state.shape)}")
@@ -172,21 +204,32 @@ class FullLightDynamicFFN(nn.Module):
             if not mask.any():
                 continue
             selected_gate = window_gate[mask, path_id].reshape(-1, 1, 1)
-            output[mask] = expert(hidden_state[mask]) * selected_gate
+            branch_output = expert(hidden_state[mask]) * selected_gate
+            # Validation can keep the residual stream in FP32 while autocast
+            # executes the expert and gate in BF16. Sparse index writes require
+            # an exact dtype match, so restore the residual-stream contract.
+            output[mask] = branch_output.to(dtype=output.dtype)
         return output
 
 
 def get_vit_encoder_layers(module: nn.Module) -> nn.ModuleList:
     """Locate DINOv2 windowed encoder ``layer`` ModuleList from common wrappers."""
-    if hasattr(module, "layer") and isinstance(module.layer, nn.ModuleList):
-        return module.layer
-    if hasattr(module, "encoder") and hasattr(module.encoder, "layer"):
-        return module.encoder.layer
-    # DinoV2 wrapper: .encoder is WindowedDinov2WithRegistersBackbone
-    if hasattr(module, "encoder") and hasattr(module.encoder, "encoder"):
-        inner = module.encoder.encoder
-        if hasattr(inner, "layer"):
-            return inner.layer
+    current: Any = module
+    visited: set[int] = set()
+    # Production RF-DETR Medium nests:
+    # Backbone.encoder -> DinoV2.encoder -> WindowedBackbone.encoder -> .layer.
+    # Tiny tests may start at any inner level, so unwrap encoder links
+    # iteratively instead of assuming one fixed wrapper depth.
+    for _ in range(6):
+        if id(current) in visited:
+            break
+        visited.add(id(current))
+        layer = getattr(current, "layer", None)
+        if isinstance(layer, nn.ModuleList):
+            return layer
+        current = getattr(current, "encoder", None)
+        if current is None:
+            break
     raise TypeError(
         "Could not find ViT encoder layers on module "
         f"{type(module).__name__}; expected WindowedDinov2* or DinoV2 wrapper"
@@ -244,6 +287,7 @@ def apply_fixed_light_ffn(
             ratio = max(full_ratio * 0.5, 0.5)
         # Keep activation simple for the light path; original may be a module from ACT2FN.
         light = ScaledDinov2MLP(hidden_size, mlp_ratio=ratio, hidden_act="gelu")
+        light.load_compressed_from_mlp(old)
         layers[idx].mlp = light.to(device=device, dtype=dtype)
         replaced.append(idx)
     return replaced
@@ -287,6 +331,7 @@ def apply_dynamic_full_light_ffn(
         dyn = dyn.to(device=device, dtype=dtype)
         if copy_full_weights:
             dyn.load_full_from_mlp(old)
+            dyn.load_light_from_mlp(old)
         layers[idx].mlp = dyn
         replaced.append(idx)
     return replaced
