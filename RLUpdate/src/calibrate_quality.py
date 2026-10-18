@@ -42,6 +42,10 @@ from RLUpdate.catalog.serialization import load_quality_table, save_quality_tabl
 from RLUpdate.progress_reporting import BatchProgressReporter
 from RLUpdate.src.calibrate import _parse_int_list
 from RLUpdate.src.modeling import build_model_wrapper
+from RLUpdate.src.trained_modules import (
+    detector_identity_path,
+    load_dynamic_backbone_modules,
+)
 from rfdetr.datasets import build_dataset, get_coco_api_from_dataset
 from rfdetr.engine import autocast, get_autocast_args
 from rfdetr.models import build_criterion_and_postprocessors
@@ -388,9 +392,19 @@ def run_quality_calibration(args: argparse.Namespace) -> dict[str, Any]:
         raise FileNotFoundError(f"dataset not found: {dataset_dir}")
     base_detector = _resolve_path(args.base_detector_pth)
     sha256_file(base_detector)
+    backbone_modules = (
+        _resolve_path(args.backbone_modules_pth)
+        if args.backbone_modules_pth is not None
+        else None
+    )
+    detector_artifact = detector_identity_path(base_detector, backbone_modules)
+    sha256_file(detector_artifact)
     output_csv = _resolve_path(args.output_csv)
     output_table = _resolve_path(args.output_table)
-    _ensure_can_write(output_csv, args.overwrite)
+    if args.resume and args.overwrite:
+        raise ValueError("--resume and --overwrite are mutually exclusive")
+    if not args.resume:
+        _ensure_can_write(output_csv, args.overwrite)
     _ensure_can_write(output_table, args.overwrite)
     output_csv.parent.mkdir(parents=True, exist_ok=True)
 
@@ -409,6 +423,14 @@ def run_quality_calibration(args: argparse.Namespace) -> dict[str, Any]:
         device=str(device),
         dec_layers=args.dec_layers,
     )
+    backbone_report = None
+    if backbone_modules is not None:
+        backbone_report = load_dynamic_backbone_modules(
+            wrapper,
+            backbone_modules,
+            base_detector_pth=base_detector,
+            expected_model_size=args.model_size,
+        )
     max_queries = int(getattr(wrapper.model.args, "num_queries", 300))
     query_candidates = _resolve_query_candidates(
         args.query_candidates,
@@ -439,11 +461,52 @@ def run_quality_calibration(args: argparse.Namespace) -> dict[str, Any]:
         "num_images",
         "eval_scope",
     ]
-    rows: list[dict[str, Any]] = []
-    with output_csv.open("w", encoding="utf-8", newline="") as handle:
+    rows_by_pair: dict[PairKey, dict[str, Any]] = {}
+    if args.resume and output_csv.exists():
+        with output_csv.open("r", encoding="utf-8", newline="") as existing:
+            reader = csv.DictReader(existing)
+            if reader.fieldnames != fieldnames:
+                raise ValueError("resume quality CSV fields do not match the current protocol")
+            for raw in reader:
+                row = {
+                    **raw,
+                    "depth": int(raw["depth"]),
+                    "query": int(raw["query"]),
+                    "num_images": int(raw["num_images"]),
+                    **{
+                        name: float(raw[name])
+                        for name in COCO_BBOX_STAT_NAMES
+                    },
+                }
+                pair = PairKey(row["depth"], row["query"])
+                if pair in rows_by_pair:
+                    raise ValueError(f"resume quality CSV contains duplicate {pair.pair_id}")
+                if row["model_size"] != args.model_size:
+                    raise ValueError("resume quality CSV model_size does not match")
+                if row["precision"] != ("fp16" if args.fp16_eval else "fp32"):
+                    raise ValueError("resume quality CSV precision does not match")
+                if row["num_images"] != num_images or row["eval_scope"] != "full_val":
+                    raise ValueError("resume quality CSV evaluation protocol does not match")
+                rows_by_pair[pair] = row
+        unexpected = set(rows_by_pair) - set(expected_pairs)
+        if unexpected:
+            raise ValueError(
+                "resume quality CSV contains pairs outside the requested grid: "
+                f"{[pair.pair_id for pair in sorted(unexpected)[:10]]}"
+            )
+        print(
+            f"[resume] completed_pairs={len(rows_by_pair)}/{len(expected_pairs)}",
+            flush=True,
+        )
+
+    output_mode = "a" if args.resume and output_csv.exists() else "w"
+    with output_csv.open(output_mode, encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=fieldnames)
-        writer.writeheader()
+        if output_mode == "w":
+            writer.writeheader()
         for index, pair in enumerate(expected_pairs, start=1):
+            if pair in rows_by_pair:
+                continue
             label = f"model={args.model_size} pair={pair.pair_id} point={index}/{len(expected_pairs)}"
             print(f"[start] {label}", flush=True)
             execution = DecoderExecution(depth=pair.depth, query=pair.query)
@@ -470,7 +533,7 @@ def run_quality_calibration(args: argparse.Namespace) -> dict[str, Any]:
                 "num_images": num_images,
                 "eval_scope": "full_val",
             }
-            rows.append(row)
+            rows_by_pair[pair] = row
             writer.writerow(row)
             handle.flush()
 
@@ -490,7 +553,7 @@ def run_quality_calibration(args: argparse.Namespace) -> dict[str, Any]:
     }
     table = build_quality_table(
         model_size=args.model_size,
-        base_detector_pth=base_detector,
+        base_detector_pth=detector_artifact,
         precision="fp16" if args.fp16_eval else "fp32",
         input_resolution=int(wrapper.model.resolution),
         dataset_name="coco",
@@ -498,7 +561,7 @@ def run_quality_calibration(args: argparse.Namespace) -> dict[str, Any]:
         dataset_protocol=dataset_protocol,
         postprocess=postprocess_config,
         num_images=num_images,
-        rows=rows,
+        rows=[rows_by_pair[pair] for pair in expected_pairs],
         expected_pairs=expected_pairs,
     )
     saved = save_quality_table(table, output_table)
@@ -508,6 +571,10 @@ def run_quality_calibration(args: argparse.Namespace) -> dict[str, Any]:
         "output_table": str(saved),
         "table_hash": sealed.table_hash,
         "detector_artifact_hash": sealed.identity.detector_artifact_hash,
+        "base_detector_pth": str(base_detector),
+        "backbone_modules_pth": (
+            str(backbone_report.artifact_path) if backbone_report is not None else None
+        ),
         "precision": sealed.identity.precision,
         "pair_count": len(sealed.pairs),
         "num_images": sealed.num_images,
@@ -533,6 +600,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--model-size", type=str, default="medium")
     parser.add_argument("--base-detector-pth", type=str, required=True)
+    parser.add_argument("--backbone-modules-pth", type=str, default=None)
     parser.add_argument("--dataset-dir", type=str, required=True)
     parser.add_argument("--dataset-file", type=str, default="coco")
     parser.add_argument("--depth-candidates", type=_parse_int_list, default=[1, 2, 3, 4])
@@ -555,6 +623,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output-csv", type=str, required=True)
     parser.add_argument("--output-table", type=str, required=True)
     parser.add_argument("--overwrite", action="store_true")
+    parser.add_argument("--resume", action="store_true")
     return parser
 
 

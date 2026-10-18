@@ -25,6 +25,9 @@ from .models import (
 DEFAULT_AP_EPSILON = 0.001
 DEFAULT_LATENCY_RATIO = 0.02
 DEFAULT_QUERY_JUMP_RATIO = 0.10
+# Absolute adjacent step and savings vs the full Pair (max depth × max query).
+DEFAULT_JUMP_ABS_DELTA_MS = 0.2
+DEFAULT_JUMP_MIN_SAVE_MS = 0.2
 
 DEFAULT_ROUTE_CONFIGS: Mapping[ObjectiveRoute, RouteConfig] = MappingProxyType(
     {
@@ -146,24 +149,72 @@ def _select_reference(bundle: CalibrationBundle) -> PairKey:
     )
 
 
+def _full_pair_key(pairs: Mapping[PairKey, object]) -> PairKey:
+    """Full Pair is the heaviest grid corner: max depth, then max query."""
+    if not pairs:
+        raise ValueError("Pair grid must not be empty")
+    return max(pairs, key=lambda key: (key.depth, key.query))
+
+
+def _is_nonlinear_latency_step(
+    previous_ms: float,
+    current_ms: float,
+    *,
+    jump_latency_ratio: float,
+    jump_abs_delta_ms: float,
+) -> bool:
+    baseline = previous_ms
+    absolute_change = abs(current_ms - baseline)
+    relative_change = absolute_change / baseline
+    return relative_change >= jump_latency_ratio or absolute_change >= jump_abs_delta_ms
+
+
 def _jump_boundary_keys(
     pairs: Mapping[PairKey, CatalogPair],
     jump_latency_ratio: float,
+    *,
+    jump_abs_delta_ms: float = DEFAULT_JUMP_ABS_DELTA_MS,
+    jump_min_save_ms: float = DEFAULT_JUMP_MIN_SAVE_MS,
+    full_pair_key: PairKey | None = None,
 ) -> set[PairKey]:
+    """Mark both ends of a same-depth Query latency jump useful vs the full Pair.
+
+    A step is a jump when adjacent Query at fixed depth changes nonlinearly
+    (relative ratio or absolute ms) **and** the faster endpoint still saves at
+    least ``jump_min_save_ms`` against the full grid corner ``(max D, max Q)``.
+    Depth structure is left to Pareto/route selection; scanning depth here would
+    mark nearly every Pair once per-layer steps exceed ~0.2 ms.
+    """
+
     if jump_latency_ratio <= 0.0:
         raise ValueError("jump_latency_ratio must be positive")
+    if jump_abs_delta_ms < 0.0 or jump_min_save_ms < 0.0:
+        raise ValueError("jump absolute thresholds must be nonnegative")
+    full_key = full_pair_key if full_pair_key is not None else _full_pair_key(pairs)
+    if full_key not in pairs:
+        raise ValueError(f"full PairKey missing from catalog pairs: {full_key.pair_id}")
+    full_latency = pairs[full_key].latency_p50_ms
+    save_ceiling = full_latency - jump_min_save_ms
+
     by_depth: dict[int, list[CatalogPair]] = {}
     for pair in pairs.values():
         by_depth.setdefault(pair.key.depth, []).append(pair)
+
     boundaries: set[PairKey] = set()
     for candidates in by_depth.values():
         ordered = sorted(candidates, key=lambda pair: pair.key.query)
         for previous, current in zip(ordered, ordered[1:]):
-            baseline = previous.latency_p50_ms
-            relative_change = abs(current.latency_p50_ms - baseline) / baseline
-            if relative_change >= jump_latency_ratio:
-                boundaries.add(previous.key)
-                boundaries.add(current.key)
+            if not _is_nonlinear_latency_step(
+                previous.latency_p50_ms,
+                current.latency_p50_ms,
+                jump_latency_ratio=jump_latency_ratio,
+                jump_abs_delta_ms=jump_abs_delta_ms,
+            ):
+                continue
+            if min(previous.latency_p50_ms, current.latency_p50_ms) > save_ceiling:
+                continue
+            boundaries.add(previous.key)
+            boundaries.add(current.key)
     return boundaries
 
 
@@ -173,10 +224,13 @@ def _catalog_pairs(
     ap_epsilon: float,
     latency_ratio: float,
     jump_latency_ratio: float,
+    jump_abs_delta_ms: float = DEFAULT_JUMP_ABS_DELTA_MS,
+    jump_min_save_ms: float = DEFAULT_JUMP_MIN_SAVE_MS,
 ) -> tuple[dict[PairKey, CatalogPair], PairKey]:
     reference_key = _select_reference(bundle)
     reference_quality = bundle.quality[reference_key]
     reference_latency = bundle.latency[reference_key].latency_p50_ms
+    full_key = _full_pair_key(bundle.latency)
     initial: dict[PairKey, CatalogPair] = {}
     for key in sorted(bundle.quality):
         quality = bundle.quality[key]
@@ -202,7 +256,13 @@ def _catalog_pairs(
             if other.key != candidate.key
         )
     }
-    jump_keys = _jump_boundary_keys(initial, jump_latency_ratio)
+    jump_keys = _jump_boundary_keys(
+        initial,
+        jump_latency_ratio,
+        jump_abs_delta_ms=jump_abs_delta_ms,
+        jump_min_save_ms=jump_min_save_ms,
+        full_pair_key=full_key,
+    )
     return (
         {
             key: replace(
@@ -306,6 +366,8 @@ def build_action_catalog(
     ap_epsilon: float = DEFAULT_AP_EPSILON,
     latency_ratio: float = DEFAULT_LATENCY_RATIO,
     jump_latency_ratio: float = DEFAULT_QUERY_JUMP_RATIO,
+    jump_abs_delta_ms: float = DEFAULT_JUMP_ABS_DELTA_MS,
+    jump_min_save_ms: float = DEFAULT_JUMP_MIN_SAVE_MS,
 ) -> ActionCatalog:
     """构建四 tier、三 route 的设备 Catalog，而不训练设备专属 Router。
 
@@ -315,6 +377,8 @@ def build_action_catalog(
 
     if ap_epsilon < 0.0 or latency_ratio < 0.0:
         raise ValueError("catalog tolerances must be nonnegative")
+    if jump_abs_delta_ms < 0.0 or jump_min_save_ms < 0.0:
+        raise ValueError("jump absolute thresholds must be nonnegative")
     _validate_route_configs(route_configs)
     bundle = join_calibration_tables(quality, latency)
     all_pairs, reference_key = _catalog_pairs(
@@ -322,6 +386,8 @@ def build_action_catalog(
         ap_epsilon=ap_epsilon,
         latency_ratio=latency_ratio,
         jump_latency_ratio=jump_latency_ratio,
+        jump_abs_delta_ms=jump_abs_delta_ms,
+        jump_min_save_ms=jump_min_save_ms,
     )
     candidates = _candidate_union(
         all_pairs,

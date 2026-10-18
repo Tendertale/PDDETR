@@ -220,9 +220,9 @@ class LatencyTable:
         _require_nonempty_string(self.device_fingerprint, "device_fingerprint")
         _require_nonempty_string(self.runtime_name, "runtime_name")
         _require_nonempty_string(self.runtime_version, "runtime_version")
-        if self.batch_size != 1:
+        if not isinstance(self.batch_size, int) or self.batch_size < 1:
             raise ValueError(
-                f"LatencyTable requires batch_size=1, got {self.batch_size}"
+                f"LatencyTable requires a positive batch_size, got {self.batch_size}"
             )
         _require_nonnegative_int(self.warmup_iters, "warmup_iters")
         _require_positive_int(self.measure_iters, "measure_iters")
@@ -256,9 +256,9 @@ class CalibrationBundle:
         _require_nonempty_string(self.device_fingerprint, "device_fingerprint")
         _require_nonempty_string(self.runtime_name, "runtime_name")
         _require_nonempty_string(self.runtime_version, "runtime_version")
-        if self.batch_size != 1:
+        if not isinstance(self.batch_size, int) or self.batch_size < 1:
             raise ValueError(
-                f"CalibrationBundle requires batch_size=1, got {self.batch_size}"
+                f"CalibrationBundle requires a positive batch_size, got {self.batch_size}"
             )
         object.__setattr__(
             self,
@@ -379,9 +379,9 @@ class CatalogMetadata:
                 self.quantization_profile_hash, "quantization_profile_hash"
             )
         _require_positive_int(self.input_resolution, "input_resolution")
-        if self.batch_size != 1:
+        if not isinstance(self.batch_size, int) or self.batch_size < 1:
             raise ValueError(
-                f"ActionCatalog requires batch_size=1, got {self.batch_size}"
+                f"ActionCatalog requires a positive batch_size, got {self.batch_size}"
             )
         _require_nonempty_string(self.device_fingerprint, "device_fingerprint")
         _require_nonempty_string(self.runtime_name, "runtime_name")

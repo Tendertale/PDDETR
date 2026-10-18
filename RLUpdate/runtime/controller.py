@@ -81,7 +81,6 @@ class TierPairController(nn.Module):
         effective_temperature = (
             self.sampling_temperature if temperature is None else float(temperature)
         )
-        context = build_catalog_context(self.catalog, self.route, like=features)
         policy_kwargs: dict[str, Any] = {
             "deterministic": deterministic,
             "temperature": effective_temperature,
@@ -89,7 +88,12 @@ class TierPairController(nn.Module):
             "complexity_spatial_shapes": complexity_spatial_shapes,
         }
         if hasattr(self.agent, "critic"):
-            policy_kwargs["catalog_context"] = context
+            # Catalog context is a Critic-only training input.  InferencePolicy
+            # intentionally has no Critic, so materialising this device tensor
+            # for every image only adds routing overhead.
+            policy_kwargs["catalog_context"] = build_catalog_context(
+                self.catalog, self.route, like=features
+            )
         output = self.agent.get_action(features, **policy_kwargs)
         requested = output.tier.reshape(-1)
         bypassed = (
@@ -131,3 +135,4 @@ class TierPairController(nn.Module):
                 action["complexity_aux_loss"] = output.complexity_output.aux_loss
         value = getattr(output, "value", torch.zeros_like(output.log_prob))
         return action, output.log_prob, value, output.entropy
+

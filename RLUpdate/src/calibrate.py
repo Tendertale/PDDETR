@@ -40,6 +40,10 @@ from RLUpdate.catalog.provenance import (
 )
 from RLUpdate.catalog.serialization import load_latency_table, save_latency_table
 from RLUpdate.progress_reporting import BatchProgressReporter
+from RLUpdate.src.trained_modules import (
+    detector_identity_path,
+    load_dynamic_backbone_modules,
+)
 from rfdetr.models.decoder_execution import DecoderExecution
 
 
@@ -65,8 +69,8 @@ def _parse_batch_size_one(value: str) -> int:
         batch_size = int(value)
     except ValueError as error:
         raise argparse.ArgumentTypeError("batch size must be an integer") from error
-    if batch_size != 1:
-        raise argparse.ArgumentTypeError("formal calibration requires batch_size=1")
+    if batch_size < 1:
+        raise argparse.ArgumentTypeError("batch size must be a positive integer")
     return batch_size
 
 
@@ -205,6 +209,7 @@ def _build_model(
     *,
     num_classes: int = 90,
     dec_layers: int | None = None,
+    backbone_modules_pth: str | None = None,
 ) -> nn.Module:
     from RLUpdate.src.modeling import build_model_wrapper
 
@@ -215,7 +220,15 @@ def _build_model(
     }
     if dec_layers is not None:
         wrapper_kwargs["dec_layers"] = dec_layers
-    return build_model_wrapper(model_size, **wrapper_kwargs).model.model
+    wrapper = build_model_wrapper(model_size, **wrapper_kwargs)
+    if backbone_modules_pth is not None:
+        load_dynamic_backbone_modules(
+            wrapper,
+            backbone_modules_pth,
+            base_detector_pth=base_detector_pth,
+            expected_model_size=model_size,
+        )
+    return wrapper.model.model
 
 
 def _build_data_loader(
@@ -355,6 +368,7 @@ def run_calibration(
     *,
     model_size: str = "base",
     base_detector_pth: str,
+    backbone_modules_pth: str | None = None,
     dataset_dir: str,
     output_table: str,
     depth_candidates: list[int] | None = None,
@@ -380,6 +394,13 @@ def run_calibration(
     # Hashing also verifies that the formal detector artifact is present before
     # a long target-device sweep starts.
     sha256_file(base_detector)
+    backbone_modules = (
+        _resolve_path(backbone_modules_pth)
+        if backbone_modules_pth is not None
+        else None
+    )
+    detector_artifact = detector_identity_path(base_detector, backbone_modules)
+    sha256_file(detector_artifact)
     output = _resolve_path(output_table)
     _ensure_output_path(output, overwrite)
     device = torch.device(device_str if torch.cuda.is_available() else "cpu")
@@ -392,6 +413,9 @@ def run_calibration(
         str(base_detector),
         str(device),
         dec_layers=dec_layers,
+        backbone_modules_pth=(
+            str(backbone_modules) if backbone_modules is not None else None
+        ),
     ).to(device)
     model.eval()
     if fp16_eval:
@@ -424,7 +448,7 @@ def run_calibration(
 
     table = build_latency_table(
         model_size=model_size,
-        base_detector_pth=base_detector,
+        base_detector_pth=detector_artifact,
         precision="fp16" if fp16_eval else "fp32",
         input_resolution=int(model_cfg.resolution),
         device_fingerprint=build_device_fingerprint(device),
@@ -443,6 +467,10 @@ def run_calibration(
         "output_table": str(saved),
         "table_hash": sealed.table_hash,
         "model_size": sealed.identity.model_size,
+        "base_detector_pth": str(base_detector),
+        "backbone_modules_pth": (
+            str(backbone_modules) if backbone_modules is not None else None
+        ),
         "precision": sealed.identity.precision,
         "device_fingerprint": sealed.device_fingerprint,
         "batch_size": sealed.batch_size,
@@ -460,6 +488,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--model-size", type=str, default="base")
     parser.add_argument("--base-detector-pth", type=str, required=True)
+    parser.add_argument("--backbone-modules-pth", type=str, default=None)
     parser.add_argument("--dataset-dir", type=str, required=True)
     parser.add_argument("--depth-candidates", type=_parse_int_list, default=None)
     parser.add_argument("--query-candidates", type=_parse_int_list, default=None)
@@ -482,6 +511,7 @@ def main(argv: list[str] | None = None) -> int:
     run_calibration(
         model_size=args.model_size,
         base_detector_pth=args.base_detector_pth,
+        backbone_modules_pth=args.backbone_modules_pth,
         dataset_dir=args.dataset_dir,
         output_table=args.output_table,
         depth_candidates=args.depth_candidates,

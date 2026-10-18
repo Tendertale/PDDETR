@@ -52,8 +52,8 @@ class DeploymentManifest:
             raise ValueError("quantization_profile_hash must be null or nonempty")
         if isinstance(self.input_resolution, bool) or int(self.input_resolution) < 1:
             raise ValueError("input_resolution must be positive")
-        if self.batch_size != 1:
-            raise ValueError("DeploymentManifest batch_size must be 1")
+        if not isinstance(self.batch_size, int) or self.batch_size < 1:
+            raise ValueError("DeploymentManifest batch_size must be a positive integer")
 
     def as_dict(self) -> dict[str, object]:
         return asdict(self)

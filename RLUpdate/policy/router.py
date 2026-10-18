@@ -226,8 +226,19 @@ class TierInferencePolicy(nn.Module):
             complexity_spatial_shapes=complexity_spatial_shapes,
             targets=targets,
         )
-        distribution = self._distribution(encoding.logits, temperature)
-        selected = torch.argmax(encoding.logits, dim=-1) if deterministic else distribution.sample()
+        # Deployment/evaluation only consumes the deterministic tier and logits
+        # (for the confidence fallback).  Constructing Categorical would add a
+        # softmax plus log-probability/entropy kernels whose results are never
+        # read on that path.  Keep the training/sampling path unchanged.
+        if deterministic:
+            selected = torch.argmax(encoding.logits, dim=-1)
+            log_prob = torch.zeros_like(selected, dtype=encoding.logits.dtype)
+            entropy = torch.zeros_like(selected, dtype=encoding.logits.dtype)
+        else:
+            distribution = self._distribution(encoding.logits, temperature)
+            selected = distribution.sample()
+            log_prob = distribution.log_prob(selected)
+            entropy = distribution.entropy()
         bypassed = torch.zeros_like(selected, dtype=torch.bool)
         if (
             not self.training
@@ -239,8 +250,8 @@ class TierInferencePolicy(nn.Module):
         return TierRoutingOutput(
             tier=selected,
             logits=encoding.logits,
-            log_prob=distribution.log_prob(selected),
-            entropy=distribution.entropy(),
+            log_prob=log_prob,
+            entropy=entropy,
             embedding=encoding.embedding,
             complexity_output=encoding.complexity_output,
             complexity_bypassed=bypassed,

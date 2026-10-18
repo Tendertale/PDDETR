@@ -9,6 +9,8 @@ from pathlib import Path
 
 from .builder import (
     DEFAULT_AP_EPSILON,
+    DEFAULT_JUMP_ABS_DELTA_MS,
+    DEFAULT_JUMP_MIN_SAVE_MS,
     DEFAULT_LATENCY_RATIO,
     DEFAULT_QUERY_JUMP_RATIO,
     DEFAULT_ROUTE_CONFIGS,
@@ -47,6 +49,8 @@ def _build_command(args: argparse.Namespace) -> int:
         ap_epsilon=args.ap_epsilon,
         latency_ratio=args.latency_ratio,
         jump_latency_ratio=args.jump_latency_ratio,
+        jump_abs_delta_ms=args.jump_abs_delta_ms,
+        jump_min_save_ms=args.jump_min_save_ms,
     )
     saved = save_action_catalog(catalog, output)
     print(
@@ -77,6 +81,8 @@ def build_parser() -> argparse.ArgumentParser:
     build.add_argument("--ap-epsilon", type=float, default=DEFAULT_AP_EPSILON)
     build.add_argument("--latency-ratio", type=float, default=DEFAULT_LATENCY_RATIO)
     build.add_argument("--jump-latency-ratio", type=float, default=DEFAULT_QUERY_JUMP_RATIO)
+    build.add_argument("--jump-abs-delta-ms", type=float, default=DEFAULT_JUMP_ABS_DELTA_MS)
+    build.add_argument("--jump-min-save-ms", type=float, default=DEFAULT_JUMP_MIN_SAVE_MS)
     build.add_argument("--overwrite", action="store_true")
     build.set_defaults(handler=_build_command)
     return parser

@@ -22,6 +22,10 @@ from RLUpdate.evaluation.report import TierEvaluationReport
 from RLUpdate.progress_reporting import BatchProgressReporter
 from RLUpdate.runtime.controller import TierPairController
 from RLUpdate.runtime.inference_policy import build_inference_policy
+from RLUpdate.src.trained_modules import (
+    detector_identity_path,
+    load_dynamic_backbone_modules,
+)
 from RLUpdate.train.artifacts import load_router_artifact
 
 
@@ -212,6 +216,7 @@ class TierEvaluator:
         self,
         *,
         detector_path: str | Path,
+        backbone_modules_path: str | Path | None = None,
         router_path: str | Path,
         catalog_path: str | Path,
         route: str,
@@ -229,6 +234,11 @@ class TierEvaluator:
         if warmup_images < 0 or measurement_images < 1 or print_freq < 1:
             raise ValueError("warmup_images must be nonnegative and measurement_images must be positive")
         self.detector_path = Path(detector_path).expanduser().resolve()
+        self.backbone_modules_path = (
+            Path(backbone_modules_path).expanduser().resolve()
+            if backbone_modules_path is not None
+            else None
+        )
         self.router_path = Path(router_path).expanduser().resolve()
         self.catalog_path = Path(catalog_path).expanduser().resolve()
         self.route = ObjectiveRoute(route)
@@ -249,7 +259,9 @@ class TierEvaluator:
         if self.route not in catalog.routes:
             raise ValueError("requested route is not available in ActionCatalog")
         router_artifact = load_router_artifact(self.router_path)
-        detector_hash = sha256_file(self.detector_path)
+        detector_hash = sha256_file(
+            detector_identity_path(self.detector_path, self.backbone_modules_path)
+        )
         if detector_hash != catalog.metadata.detector_artifact_hash:
             raise ValueError("detector artifact hash does not match ActionCatalog")
         if router_artifact["detector_artifact_hash"] != catalog.metadata.detector_artifact_hash:
@@ -293,6 +305,13 @@ class TierEvaluator:
         """执行确定性 COCO 评估和独立延迟测量，并可选写出 JSON 报告。"""
         catalog, router_artifact, detector_hash = self._load_and_validate()
         loaded_detector = self.detector_loader(self.detector_path, catalog.metadata.model_size, self.device)
+        if self.backbone_modules_path is not None:
+            load_dynamic_backbone_modules(
+                loaded_detector,
+                self.backbone_modules_path,
+                base_detector_pth=self.detector_path,
+                expected_model_size=catalog.metadata.model_size,
+            )
         detector = _unwrap_detector(loaded_detector).to(self.device).float().eval()
         detector.requires_grad_(False)
         inference_policy = build_inference_policy(router_artifact).to(self.device).float().eval()
@@ -359,6 +378,7 @@ def build_parser() -> argparse.ArgumentParser:
     """声明评估所需的检测器、Router、Catalog、数据集与输出位置。"""
     parser = argparse.ArgumentParser(description="Evaluate deterministic PMDETR tier routing.")
     parser.add_argument("--detector", required=True)
+    parser.add_argument("--backbone-modules", default=None)
     parser.add_argument("--router", required=True)
     parser.add_argument("--catalog", required=True)
     parser.add_argument("--route", choices=[route.value for route in ObjectiveRoute], required=True)
@@ -376,6 +396,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     report = TierEvaluator(
         detector_path=args.detector,
+        backbone_modules_path=args.backbone_modules,
         router_path=args.router,
         catalog_path=args.catalog,
         route=args.route,

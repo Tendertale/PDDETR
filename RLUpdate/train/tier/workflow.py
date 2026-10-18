@@ -33,6 +33,11 @@ from RLUpdate.src.complexity import compute_ccm_aux_targets
 from RLUpdate.src.modeling import get_model_spec
 from RLUpdate.src.ppo import compute_gae, ppo_clipped_actor_critic_loss
 from RLUpdate.src.rollout import PPOTransition, PPOTransitionBuffer
+from RLUpdate.src.trained_modules import (
+    detector_identity_path,
+    load_dynamic_backbone_modules,
+    load_pretrained_ccm,
+)
 from RLUpdate.train.artifacts import (
     build_router_artifact,
     build_training_checkpoint,
@@ -261,7 +266,11 @@ class TierPPOWorkflow:
             routes=self.config.tier_ppo.routes,
             loader=self.catalog_loader,
         )
-        detector_hash = sha256_file(self.config.model.base_detector_pth)
+        detector_artifact = detector_identity_path(
+            self.config.model.base_detector_pth,
+            self.config.model.backbone_modules_pth,
+        )
+        detector_hash = sha256_file(detector_artifact)
         if detector_hash != self.catalogs[0].metadata.detector_artifact_hash:
             raise ValueError("detector artifact hash does not match the ActionCatalog")
         wrapper = self.model_builder(
@@ -270,6 +279,13 @@ class TierPPOWorkflow:
             pretrain_weights=self.config.model.base_detector_pth,
             device=str(self.device),
         )
+        if self.config.model.backbone_modules_pth is not None:
+            load_dynamic_backbone_modules(
+                wrapper,
+                self.config.model.backbone_modules_pth,
+                base_detector_pth=self.config.model.base_detector_pth,
+                expected_model_size=self.config.model.size,
+            )
         self.detector = _unwrap_detector(wrapper).to(self.device).float().eval()
         self.detector.requires_grad_(False)
         self._frozen_detector_parameters = tuple(self.detector.named_parameters())
@@ -277,6 +293,19 @@ class TierPPOWorkflow:
 
         feature_dim = int(get_model_spec(self.config.model.size).config_cls()().hidden_dim)
         complexity_module = self._build_complexity_module(feature_dim)
+        if self.config.tier_ppo.ccm_checkpoint_pth is not None:
+            if complexity_module is None:
+                raise ValueError("CCM checkpoint requires an enabled complexity module")
+            if self.config.model.backbone_modules_pth is None:
+                raise ValueError("CCM checkpoint requires model.backbone_modules_pth")
+            load_pretrained_ccm(
+                complexity_module,
+                self.config.tier_ppo.ccm_checkpoint_pth,
+                base_detector_pth=self.config.model.base_detector_pth,
+                backbone_modules_pth=self.config.model.backbone_modules_pth,
+                expected_model_size=self.config.model.size,
+                expected_variant=self.config.tier_ppo.ccm_variant,
+            )
         self.agent = TierPPOAgent(
             feature_dim=feature_dim,
             hidden_dim=max(128, feature_dim // 2),

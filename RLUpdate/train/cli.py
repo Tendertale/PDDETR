@@ -42,6 +42,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--print-freq", type=int, default=None, help="emit one complete progress log every N batches")
     parser.add_argument("--dry-run", action="store_true", default=None)
     parser.add_argument("--base-detector-pth", type=str, default=None)
+    parser.add_argument("--backbone-modules-pth", type=str, default=None)
 
     parser.add_argument("--catalog-json", action="append", default=None)
     parser.add_argument("--routes", type=_parse_routes, default=None)
@@ -57,7 +58,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--entropy-coef", type=float, default=None)
     parser.add_argument("--margin-threshold", type=float, default=None)
     parser.add_argument("--complexity-bypass-threshold", type=float, default=None)
-    parser.add_argument("--ccm-variant", choices=["baseline", "token_pool", "light_conv", "slim_dilated"], default=None)
+    parser.add_argument(
+        "--ccm-variant",
+        choices=[
+            "baseline",
+            "token_pool",
+            "light_conv",
+            "slim_dilated",
+            "es_moe_light_conv",
+            "es_moe",
+        ],
+        default=None,
+    )
+    parser.add_argument("--ccm-checkpoint-pth", type=str, default=None)
     parser.add_argument("--ccm-hidden-channels", type=int, default=None)
     parser.add_argument("--complexity-input-source", choices=["flatten_token", "projector_p4"], default=None)
     parser.add_argument("--disable-ccm", dest="use_ccm", action="store_false", default=None)
@@ -84,6 +97,7 @@ def build_run_summary(config: TrainConfig) -> dict[str, Any]:
         "model": {
             "size": config.model.size,
             "base_detector_pth": config.model.base_detector_pth,
+            "backbone_modules_pth": config.model.backbone_modules_pth,
             "dec_layers": config.model.dec_layers,
             "num_queries": config.model.num_queries,
         },
@@ -117,6 +131,11 @@ def build_run_summary(config: TrainConfig) -> dict[str, Any]:
             "ccm_variant": config.tier_ppo.ccm_variant,
             "complexity_input_source": config.tier_ppo.complexity_input_source,
             "use_ccm": config.tier_ppo.use_ccm,
+            "ccm_checkpoint_pth": (
+                str(config.tier_ppo.ccm_checkpoint_pth)
+                if config.tier_ppo.ccm_checkpoint_pth is not None
+                else None
+            ),
         }
     else:
         summary["ccm_pretrain"] = {

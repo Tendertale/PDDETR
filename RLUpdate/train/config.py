@@ -116,6 +116,7 @@ class ModelConfig:
     base_detector_pth: str
     dec_layers: int
     num_queries: int
+    backbone_modules_pth: str | None = None
 
 
 @dataclass(frozen=True)
@@ -162,6 +163,7 @@ class TierPPOConfig:
     ccm_hidden_channels: int | None = None
     complexity_input_source: str = "flatten_token"
     use_ccm: bool = True
+    ccm_checkpoint_pth: Path | None = None
     use_state_spatial_encoder: bool = False
     training_precision: str = "fp32"
 
@@ -196,6 +198,14 @@ class TierPPOConfig:
         if variant not in _CCM_VARIANTS:
             raise ValueError(f"ccm_variant must be one of {sorted(_CCM_VARIANTS)}")
         object.__setattr__(self, "ccm_variant", variant)
+        if self.ccm_checkpoint_pth is not None:
+            object.__setattr__(
+                self,
+                "ccm_checkpoint_pth",
+                Path(self.ccm_checkpoint_pth).expanduser().resolve(),
+            )
+            if not self.use_ccm:
+                raise ValueError("ccm_checkpoint_pth requires use_ccm=True")
         if self.ccm_hidden_channels is not None:
             _require_positive_int(self.ccm_hidden_channels, "ccm_hidden_channels")
         source = str(self.complexity_input_source).strip().lower()
@@ -374,6 +384,12 @@ def resolve_config(args: Namespace, now: datetime | None = None) -> TrainConfig:
     _merge_override(raw, "train", "mode", getattr(args, "mode", None))
     _merge_override(raw, "model", "size", getattr(args, "model_size", None))
     _merge_override(raw, "model", "base_detector_pth", getattr(args, "base_detector_pth", None))
+    _merge_override(
+        raw,
+        "model",
+        "backbone_modules_pth",
+        getattr(args, "backbone_modules_pth", None),
+    )
     _merge_override(raw, "dataset", "dir", getattr(args, "dataset_dir", None))
     _merge_override(raw, "dataset", "file", getattr(args, "dataset_file", None))
     _merge_override(raw, "runtime", "output_dir", getattr(args, "output_dir", None))
@@ -402,6 +418,7 @@ def resolve_config(args: Namespace, now: datetime | None = None) -> TrainConfig:
         "ccm_hidden_channels": getattr(args, "ccm_hidden_channels", None),
         "complexity_input_source": getattr(args, "complexity_input_source", None),
         "use_ccm": getattr(args, "use_ccm", None),
+        "ccm_checkpoint_pth": getattr(args, "ccm_checkpoint_pth", None),
         "use_state_spatial_encoder": getattr(args, "use_state_spatial_encoder", None),
     }
     for key, value in tier_overrides.items():
@@ -459,6 +476,7 @@ def resolve_config(args: Namespace, now: datetime | None = None) -> TrainConfig:
         ccm_hidden_channels=(int(tier_data["ccm_hidden_channels"]) if tier_data.get("ccm_hidden_channels") is not None else None),
         complexity_input_source=str(tier_data.get("complexity_input_source", "flatten_token")),
         use_ccm=bool(tier_data.get("use_ccm", True)),
+        ccm_checkpoint_pth=tier_data.get("ccm_checkpoint_pth"),
         use_state_spatial_encoder=bool(tier_data.get("use_state_spatial_encoder", False)),
         training_precision=str(tier_data.get("training_precision", "fp32")),
     )
@@ -478,6 +496,11 @@ def resolve_config(args: Namespace, now: datetime | None = None) -> TrainConfig:
         base_detector_pth=str(model_data.get("base_detector_pth") or get_default_detector_pth(model_size)),
         dec_layers=int(model_data.get("dec_layers", get_default_dec_layers(model_size))),
         num_queries=int(model_data.get("num_queries", model_spec.config_cls()().num_queries)),
+        backbone_modules_pth=(
+            str(Path(model_data["backbone_modules_pth"]).expanduser().resolve())
+            if model_data.get("backbone_modules_pth") is not None
+            else None
+        ),
     )
     config_path = Path(args.config_json).expanduser().resolve() if getattr(args, "config_json", None) else None
     return TrainConfig(
