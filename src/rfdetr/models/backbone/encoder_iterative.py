@@ -150,13 +150,18 @@ class Stage1Budget:
     """Keep Stage 1 within the global parameter budget and attention reserve."""
 
     def __init__(self, encoder_parameters: int, target_reduction_ratio: float,
-                 reserve_fraction: float, reserve_min_parameters: int):
+                 reserve_fraction: float, reserve_min_parameters: int,
+                 stage1_cap: int | None = None):
         if encoder_parameters <= 0 or not 0 < target_reduction_ratio < 1:
             raise ValueError("Encoder parameters and target reduction ratio are invalid")
         if not 0 <= reserve_fraction < 1 or reserve_min_parameters < 0:
             raise ValueError("Attention reserve configuration is invalid")
         self.original_parameters = int(encoder_parameters)
         self.total = round(self.original_parameters * target_reduction_ratio)
+        if stage1_cap is not None:
+            if not 0 <= int(stage1_cap) <= self.total:
+                raise ValueError("stage1_cap must lie within the total parameter deletion budget")
+            reserve_fraction, reserve_min_parameters = 0.0, self.total - int(stage1_cap)
         self.reserved = max(round(self.total * reserve_fraction), int(reserve_min_parameters))
         self.stage1_cap = self.total - self.reserved
         if self.stage1_cap < 0:
@@ -235,23 +240,63 @@ class Stage1PruningController:
                 continue
             scores = self.ema.ema[block].detach().float().cpu().tolist()
             ordered = sorted(active, key=lambda channel: (scores[channel], channel))
-            for offset in range(0, len(ordered) - self.granularity + 1, self.granularity):
-                channels = tuple(ordered[offset:offset + self.granularity])
-                cost = self.channel_costs[block] * self.granularity
-                if self.budget.can_remove_group(cost):
-                    groups.append({
-                        "block": block,
-                        "channels": list(channels),
-                        "score": float(sum(scores[channel] for channel in channels)),
-                        "parameter_cost": cost,
-                        "width_before": len(active),
-                        "width_after": len(active) - self.granularity,
-                    })
+            channels = tuple(ordered[:self.granularity])
+            cost = self.channel_costs[block] * self.granularity
+            if self.budget.can_remove_group(cost):
+                groups.append({
+                    "block": block,
+                    "channels": list(channels),
+                    "score": float(sum(scores[channel] for channel in channels)),
+                    "parameter_cost": cost,
+                    "width_before": len(active),
+                    "width_after": len(active) - self.granularity,
+                })
         return sorted(groups, key=lambda row: (row["score"], row["block"], row["channels"]))
 
     def select_lowest_group(self) -> dict[str, object] | None:
         groups = self.legal_groups()
         return groups[0] if groups else None
+
+    def select_latency_normalized_group(self, latency_saving, epsilon: float) -> dict[str, object] | None:
+        """Pick the legal group with the lowest ``score / max(saving, epsilon)``.
+
+        ``latency_saving(block, width_before, width_after)`` returns the predicted
+        latency saved by the step (any positive unit); savings at or below
+        ``epsilon`` are clamped so such groups sort last but stay legal.
+        """
+        if not epsilon > 0:
+            raise ValueError("epsilon must be positive")
+        groups = self.legal_groups()
+        for group in groups:
+            saving = float(latency_saving(group["block"], group["width_before"], group["width_after"]))
+            group["latency_saving"] = saving
+            group["selection_value"] = group["score"] / max(saving, float(epsilon))
+        groups.sort(key=lambda row: (row["selection_value"], row["block"]))
+        return groups[0] if groups else None
+
+    @staticmethod
+    def reset_optimizer_state(optimizer: torch.optim.Optimizer | None, parameter: nn.Parameter) -> None:
+        """Zero AdamW moments of one parameter after a closed-form weight update."""
+        if optimizer is None:
+            return
+        for value in optimizer.state.get(parameter, {}).values():
+            if torch.is_tensor(value) and value.shape == parameter.shape:
+                value.zero_()
+
+    def stop_state_v2(self, predicted_ratios: Mapping[int, float], quota_ratios: Mapping[int, float],
+                      optimizer_steps: int, max_optimizer_steps: int) -> str | None:
+        """Pipeline v2 stop: every batch at/below its Stage 1 latency quota, or a limit hit."""
+        if all(float(predicted_ratios[b]) <= float(quota_ratios[b]) for b in quota_ratios):
+            return "STAGE1_QUOTA_REACHED"
+        if self.prune_rounds >= self.max_rounds:
+            return "TARGET_UNREACHABLE_MAX_ROUNDS"
+        if optimizer_steps >= max_optimizer_steps:
+            return "TARGET_UNREACHABLE_MAX_STEPS"
+        if self.legal_groups():
+            return None
+        if not any(width - self.granularity >= self.min_width for width in self.widths):
+            return "TARGET_UNREACHABLE_MIN_WIDTH"
+        return "STAGE1_PARAM_CAP_REACHED"
 
     def _zero_state(self, optimizer: torch.optim.Optimizer | None, parameter: nn.Parameter,
                     channel_index: torch.Tensor, axis: int) -> None:
@@ -272,6 +317,8 @@ class Stage1PruningController:
     @torch.no_grad()
     def apply_group_mask(self, block: int, channels: Sequence[int],
                          optimizer: torch.optim.Optimizer | None = None) -> dict[str, object]:
+        if type(block) is not int or not 0 <= block < len(self.layers):
+            raise ValueError(f"Invalid MLP block index: {block}")
         selected = tuple(sorted(set(int(channel) for channel in channels)))
         if len(selected) != self.granularity:
             raise ValueError(f"A pruning event must remove exactly {self.granularity} channels")

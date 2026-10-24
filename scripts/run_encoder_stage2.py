@@ -24,11 +24,16 @@ import torch
 
 from rfdetr.models.backbone.encoder_attention_budget import (
     AttentionWidthLatencyLUT,
+    NormalizedMultiBatchAttentionLUT,
+    allocate_latency_constrained,
     allocation_report,
+    uniform_allocation,
     attention_mac_reduction_estimate,
     attention_unit_costs,
     option_sensitivity,
 )
+from rfdetr.models.backbone.encoder_budget_allocator import rebudget_stage2
+from rfdetr.models.backbone.encoder_compensation import refit_attention_output_sequential
 from rfdetr.models.backbone.encoder_pruning import (
     build_stage2_dense_model,
     count_encoder_parameters,
@@ -44,6 +49,12 @@ from rfdetr.models.backbone.encoder_scores import (
     snp_value_residual_scores,
     snp_value_scores,
     taylor_attention_unit_scores,
+)
+from rfdetr.util.experiment_tracking import tracked_entrypoint
+from rfdetr.util.wandb_logger import (
+    EncoderWandbLogger,
+    get_active_wandb_logger,
+    validate_wandb_config,
 )
 from run_encoder_stage1 import (
     StageFiles,
@@ -70,6 +81,7 @@ from run_encoder_stage1 import (
     evaluate_epochs,
     read_json,
 )
+from run_encoder_pruning_probe import dataset as evaluation_dataset
 from run_encoder_pruning_probe import report, write_json
 
 
@@ -99,6 +111,7 @@ def _stage2_epoch_checkpoints(config: Mapping[str, Any]) -> list[int]:
 
 
 def _validate_stage2_config(config: Mapping[str, Any], action: str) -> None:
+    validate_wandb_config(config)
     common = ["model_checkpoint", "stage1_checkpoint", "output_dir", "seed",
               "model.resolution", "runtime.device", "runtime.precision",
               "runtime.allow_tf32", "runtime.cudnn_benchmark"]
@@ -125,6 +138,36 @@ def _validate_stage2_config(config: Mapping[str, Any], action: str) -> None:
         if not math.isfinite(float(teacher["fg_weight"])) or float(teacher["fg_weight"]) < 0:
             raise ValueError("teacher.fg_weight must be finite and nonnegative")
 
+    v2 = config.get("pipeline_version") == 2
+    if v2 and action in {"profile-attn-lut", "__attn-lut-worker"}:
+        _require(config, ["attention_lut_path", "latency_context.batch_sizes",
+                          "lut_profile_attention.width_start", "lut_profile_attention.width_end",
+                          "lut_profile_attention.width_step", "lut_profile_attention.rounds",
+                          "lut_profile_attention.warmup_per_point",
+                          "lut_profile_attention.measurements_per_point",
+                          "lut_profile_attention.seed"])
+        profile = config["lut_profile_attention"]
+        if "{batch}" not in str(config["attention_lut_path"]):
+            raise ValueError("Pipeline v2 attention_lut_path must contain a {batch} placeholder")
+        if (int(profile["width_start"]) != 64 or int(profile["width_step"]) < 1
+                or (64 - int(profile["width_end"])) % int(profile["width_step"])
+                or int(profile["rounds"]) < 2):
+            raise ValueError("Pipeline v2 attention LUT widths must descend from 64 in exact steps")
+        return
+    if v2 and action == "allocate":
+        _require(config, ["attention_lut_path", "latency_context.batch_sizes",
+                          "allocation.group_channels_per_head", "allocation.min_qk_width",
+                          "allocation.min_v_width", "allocation.budget_source",
+                          "allocation.plan_choice", "allocation.x2_latency_report",
+                          "allocation.source_label", "allocation.stage1_label",
+                          "budget.target_latency_ratio"])
+        allocation = config["allocation"]
+        if (allocation["budget_source"] != "pipeline_rebudget"
+                or allocation["plan_choice"] != "latency_constrained"
+                or int(allocation["min_qk_width"]) != int(allocation["min_v_width"])
+                or (64 - int(allocation["min_qk_width"])) % int(allocation["group_channels_per_head"])):
+            raise ValueError("Pipeline v2 allocation uses pipeline_rebudget, latency_constrained and one exact min width")
+        return
     if action in {"profile-attn-lut", "__attn-lut-worker"}:
         _require(config, ["attention_lut_path", "lut_profile_attention.batch_size",
                           "lut_profile_attention.width_start", "lut_profile_attention.width_end",
@@ -212,6 +255,11 @@ def _validate_stage2_config(config: Mapping[str, Any], action: str) -> None:
         if (densify_cfg.get("strict_reload", True) is not True
                 or densify_cfg.get("compare_masked_and_dense", True) is not True):
             raise ValueError("Stage 2 densify requires strict_reload and compare_masked_and_dense")
+        o_proj = densify_cfg.get("o_proj_ls")
+        if o_proj is not None and o_proj.get("enabled"):
+            _require(config, ["coco_root", "densify.o_proj_ls.calib_images",
+                              "densify.o_proj_ls.holdout_images", "densify.o_proj_ls.seed",
+                              "densify.o_proj_ls.lam_rel_grid", "densify.o_proj_ls.batch_size"])
         return
 
     if action in {"distill", "run-all"}:
@@ -285,6 +333,10 @@ def _validate_stage2_config(config: Mapping[str, Any], action: str) -> None:
 
 def _load_stage1_start(config: Mapping[str, Any], device: torch.device):
     """Load the Stage 1 recovered dense checkpoint and read its remaining budget."""
+    if config.get("pipeline_version") == 2 and config["stage1_checkpoint"] == "source":
+        model, backbone, args, _info = _load_source(config, device)
+        mlp_widths = [int(layer.mlp.fc1.out_features) for layer in backbone.encoder.layer]
+        return model, backbone, args, {"stage": "source"}, 0, mlp_widths
     path = Path(config["stage1_checkpoint"])
     if not path.is_file():
         raise FileNotFoundError(f"Stage 1 checkpoint does not exist: {path}")
@@ -297,13 +349,14 @@ def _load_stage1_start(config: Mapping[str, Any], device: torch.device):
 
 
 def _attn_lut_context(config: Mapping[str, Any], device: torch.device,
-                      mlp_widths: Sequence[int]) -> dict[str, Any]:
+                      mlp_widths: Sequence[int], batch: int | None = None) -> dict[str, Any]:
     runtime = config["runtime"]
     profile = config["lut_profile_attention"]
+    batch = int(profile["batch_size"]) if batch is None else int(batch)
     return {
         "device": runtime["device"],
-        "input_shape": [int(profile["batch_size"]), 3, 576, 576],
-        "batch_size": int(profile["batch_size"]),
+        "input_shape": [batch, 3, 576, 576],
+        "batch_size": batch,
         "precision": runtime["precision"],
         "allow_tf32": bool(runtime["allow_tf32"]),
         "cudnn_benchmark": bool(runtime["cudnn_benchmark"]),
@@ -325,10 +378,10 @@ def _attn_widths(profile: Mapping[str, Any]) -> list[int]:
 
 @torch.no_grad()
 def _profile_attn_lut_worker(config: Mapping[str, Any], round_index: int,
-                             output_path: Path) -> None:
+                             output_path: Path, batch: int | None = None) -> None:
     device, seed = _configure_runtime(config)
     model, backbone, _args, _payload, _budget, mlp_widths = _load_stage1_start(config, device)
-    context = _attn_lut_context(config, device, mlp_widths)
+    context = _attn_lut_context(config, device, mlp_widths, batch)
     profile = config["lut_profile_attention"]
     widths = _attn_widths(profile)
     heads = int(backbone.encoder.layer[0].attention.attention.num_attention_heads)
@@ -380,7 +433,8 @@ def _profile_attn_lut_worker(config: Mapping[str, Any], round_index: int,
         del candidate
         handled += 1
         if handled % 10 == 0 or handled == len(points):
-            print(json.dumps({"phase": "attn_lut_profile", "round": round_index + 1,
+            print(json.dumps({"phase": "attn_lut_profile", "batch": context["batch_size"],
+                              "round": round_index + 1,
                               "completed": handled, "total": len(points)}), flush=True)
     write_json(output_path, {"round": round_index + 1,
                              "seed": int(profile["seed"]) + round_index,
@@ -391,14 +445,33 @@ def profile_attn_lut(config: Mapping[str, Any], config_path: Path) -> Path:
     _validate_stage2_config(config, "profile-attn-lut")
     output_dir = Path(config["output_dir"])
     output_dir.mkdir(parents=True, exist_ok=True)
+    if config.get("pipeline_version") != 2:
+        return _profile_attn_lut_batch(config, config_path, None, output_dir)
+    target = None
+    for batch in [int(b) for b in config["latency_context"]["batch_sizes"]]:
+        target = Path(str(config["attention_lut_path"]).format(batch=batch))
+        if target.is_file():
+            print(f"Attention width LUT for batch {batch} already exists: {target}", flush=True)
+            continue
+        _profile_attn_lut_batch(config, config_path, batch, output_dir)
+    return target
+
+
+def _profile_attn_lut_batch(config: Mapping[str, Any], config_path: Path, batch: int | None,
+                            output_dir: Path) -> Path:
     rounds = int(config["lut_profile_attention"]["rounds"])
     script = Path(__file__).resolve()
     round_paths = []
+    suffix = "" if batch is None else f"_b{batch}"
     for round_index in range(rounds):
-        round_path = output_dir / f"attn_lut_round_{round_index + 1}.json"
+        round_path = output_dir / f"attn_lut_round{suffix}_{round_index + 1}.json"
         command = [sys.executable, str(script), "__attn-lut-worker", "--config",
                    str(config_path.resolve()), "--round-index", str(round_index),
                    "--round-output", str(round_path)]
+        if batch is not None:
+            command += ["--batch-size", str(batch)]
+        print(f"[attn-lut] batch={batch if batch is not None else 'config'} round "
+              f"{round_index + 1}/{rounds}", flush=True)
         subprocess.run(command, cwd=ROOT, check=True)
         round_paths.append(round_path)
     payloads = [read_json(path) for path in round_paths]
@@ -443,7 +516,8 @@ def profile_attn_lut(config: Mapping[str, Any], config_path: Path) -> Path:
             noise[f"{block}:{kind}"] = {
                 "process_mean_std_ms": statistics.stdev(means) if len(means) > 1 else 0.0,
                 "process_mean_range_ms": max(means) - min(means)}
-    target = Path(config["attention_lut_path"])
+    target = (Path(config["attention_lut_path"]) if batch is None
+              else Path(str(config["attention_lut_path"]).format(batch=batch)))
     target.parent.mkdir(parents=True, exist_ok=True)
     write_json(target, {
         "format_version": 1, "context": first_context,
@@ -738,6 +812,24 @@ def calibrate(config: Mapping[str, Any]) -> Path:
     }
     path = output / "stage2_scores.json"
     write_json(path, record)
+    wb = get_active_wandb_logger()
+    if wb is not None:
+        cal_summary = []
+        for row in layer_rows:
+            item: dict[str, Any] = {
+                "block": row["block"],
+                "vbmf_rank_stats": row["vbmf_rank_stats"],
+            }
+            if "stability" in row:
+                item["spearman_qk"] = row["stability"].get("spearman_qk")
+                item["spearman_v"] = row["stability"].get("spearman_v")
+            cal_summary.append(item)
+        wb.update_summary({"stage2_calibrate": {
+            "image_count": images,
+            "mlp_widths": mlp_widths,
+            "scoring": dict(config["scoring"]),
+            "layers": cal_summary,
+        }})
     print(f"Wrote Stage 2 calibration scores: {path}", flush=True)
     return path
 
@@ -779,12 +871,41 @@ def allocate(config: Mapping[str, Any]) -> Path:
     device, _seed = _configure_runtime(config)
     model, backbone, _args, start_payload, budget_params, mlp_widths = _load_stage1_start(
         config, device)
-    lut_path = Path(config["attention_lut_path"])
-    if not lut_path.is_file():
-        raise FileNotFoundError(f"Attention width LUT does not exist: {lut_path}")
-    lut = AttentionWidthLatencyLUT.load(lut_path)
-    profile = config["lut_profile_attention"]
-    lut.validate_context(_attn_lut_context(config, device, mlp_widths), _device_name(device))
+    v2 = config.get("pipeline_version") == 2
+    rebudget = None
+    if v2:
+        lut_path = Path(str(config["attention_lut_path"]))
+        luts = {}
+        for batch in [int(b) for b in config["latency_context"]["batch_sizes"]]:
+            path = Path(str(config["attention_lut_path"]).format(batch=batch))
+            if not path.is_file():
+                raise FileNotFoundError(f"Attention width LUT does not exist: {path}")
+            luts[batch] = AttentionWidthLatencyLUT.load(path)
+            luts[batch].validate_context(_attn_lut_context(config, device, mlp_widths, batch),
+                                         _device_name(device))
+        lut = luts[max(luts)]
+        latency = read_json(config["allocation"]["x2_latency_report"])["summary"]
+        allocation_cfg = config["allocation"]
+
+        def measured(label: str) -> dict[int, float]:
+            return {b: float(latency[label][f"encoder_forward:b{b}"]["across_rounds"]["mean_ms"])
+                    for b in luts}
+
+        stage1_predicted = None
+        plan_path = config.get("pipeline_budget_path")
+        if plan_path and Path(plan_path).is_file():
+            stage1_payload_ratios = start_payload.get("pipeline_v2", {}).get("predicted_latency_ratio_b")
+            if stage1_payload_ratios:
+                stage1_predicted = {int(b): float(r) for b, r in stage1_payload_ratios.items()}
+        rebudget = rebudget_stage2(float(config["budget"]["target_latency_ratio"]),
+                                   measured(allocation_cfg["source_label"]),
+                                   measured(allocation_cfg["stage1_label"]), stage1_predicted)
+    else:
+        lut_path = Path(config["attention_lut_path"])
+        if not lut_path.is_file():
+            raise FileNotFoundError(f"Attention width LUT does not exist: {lut_path}")
+        lut = AttentionWidthLatencyLUT.load(lut_path)
+        lut.validate_context(_attn_lut_context(config, device, mlp_widths), _device_name(device))
     scores_path = output / "stage2_scores.json"
     if not scores_path.is_file():
         raise FileNotFoundError(f"Stage 2 scores do not exist: {scores_path}")
@@ -807,9 +928,22 @@ def allocate(config: Mapping[str, Any]) -> Path:
     sens_v = [option_sensitivity(row["v_order"], torch.tensor(row["taylor_v"]), grid)
               for row in layers]
     unit_costs = attention_unit_costs(backbone)
-    report_all = allocation_report(
-        lut, sens_qk, sens_v, budget_params, unit_costs, heads, step, min_width,
-        original, float(allocation_cfg["gamma"]), lut.baseline["mean_ms"])
+    if v2:
+        targets = {int(b): float(r) for b, r in rebudget["target_vs_stage1_b"].items()}
+        print(f"[stage2/allocate] latency_constrained targets vs Stage 1: {targets}; "
+              f"parameter budget {budget_params}", flush=True)
+        report_all = {
+            "latency_constrained": allocate_latency_constrained(
+                luts, targets, sens_qk, sens_v, budget_params, unit_costs, heads, step,
+                min_width, original),
+            "uniform": uniform_allocation(NormalizedMultiBatchAttentionLUT(luts), len(sens_qk),
+                                          budget_params, unit_costs, heads, step, min_width,
+                                          original, 1.0),
+        }
+    else:
+        report_all = allocation_report(
+            lut, sens_qk, sens_v, budget_params, unit_costs, heads, step, min_width,
+            original, float(allocation_cfg["gamma"]), lut.baseline["mean_ms"])
     choice = str(allocation_cfg["plan_choice"])
     chosen = report_all[choice]
     qk_orders = [row["qk_order"] for row in layers]
@@ -839,8 +973,32 @@ def allocate(config: Mapping[str, Any]) -> Path:
         "mac_estimates": macs,
         "evidence_type": "DESIGN_PREDICTION_NOT_FINAL_MEASUREMENT",
     }
+    if rebudget is not None:
+        record["rebudget"] = rebudget
+        record["predicted_ratio_vs_stage1_b"] = chosen.get("predicted_ratio_b")
+        record["predicted_ratio_vs_source_b"] = {
+            b: float(r) * float(rebudget["stage1_measured_ratio_b"][b])
+            for b, r in (chosen.get("predicted_ratio_b") or {}).items()}
+        record["allocation_status"] = chosen.get("status")
+        print(f"[stage2/allocate] status={chosen.get('status')} predicted vs source: "
+              f"{record['predicted_ratio_vs_source_b']}", flush=True)
     path = output / "stage2_allocation.json"
     write_json(path, record)
+    wb = get_active_wandb_logger()
+    if wb is not None:
+        wb.log_widths("stage2_allocate/qk_width", chosen["qk_widths"])
+        wb.log_widths("stage2_allocate/v_width", chosen["v_widths"])
+        wb.update_summary({"stage2_allocate": {
+            "plan_choice": choice,
+            "budget_params": budget_params,
+            "parameters_used": chosen["parameters_used"],
+            "B_remaining_after": record["B_remaining_after"],
+            "predicted_mean_ms": chosen["predicted_mean_ms"],
+            "predicted_ratio": chosen["predicted_ratio"],
+            "qk_widths": chosen["qk_widths"],
+            "v_widths": chosen["v_widths"],
+            "mac_estimate": macs.get(choice),
+        }})
     print(f"Wrote Stage 2 allocation: {path}", flush=True)
     print(f"{'block':>5} {'w_qk':>5} {'w_v':>5}", flush=True)
     for block, (wq, wv) in enumerate(zip(chosen["qk_widths"], chosen["v_widths"])):
@@ -960,6 +1118,28 @@ def densify(config: Mapping[str, Any], device: torch.device | None = None) -> Pa
             equivalence = "NOT_EQUIVALENT_BY_DESIGN"
         diffs: dict[str, float] = {}
         _max_output_diffs(masked(sample), dense(sample), "detector_outputs", diffs)
+    compensation_rows = None
+    o_proj = config["densify"].get("o_proj_ls") or {}
+    if o_proj.get("enabled"):
+        del masked, masked_bb
+        train = evaluation_dataset(Path(config["coco_root"]), "train", resolution)
+        count = int(o_proj["calib_images"]) + int(o_proj["holdout_images"])
+        indices = random.Random(int(o_proj["seed"])).sample(range(len(train)), count)
+        batch_size = int(o_proj["batch_size"])
+
+        def batches(selected):
+            def generate():
+                for start in range(0, len(selected), batch_size):
+                    yield torch.stack([train[i][0] for i in selected[start:start + batch_size]])
+            return generate
+
+        print(f"[stage2/compensate] O-projection ridge refit on {len(stage2_plan)} changed blocks",
+              flush=True)
+        compensation_rows = refit_attention_output_sequential(
+            dense_bb, reference_bb, list(stage2_plan), batches(indices[:int(o_proj["calib_images"])]),
+            batches(indices[int(o_proj["calib_images"]):]),
+            [float(v) for v in o_proj["lam_rel_grid"]], device,
+            log=lambda line: print(line, flush=True))
     p1 = count_encoder_parameters(reference_bb)
     p2 = count_encoder_parameters(dense_bb)
     budget_after = budget_before - (p1 - p2)
@@ -1001,6 +1181,8 @@ def densify(config: Mapping[str, Any], device: torch.device | None = None) -> Pa
         "scores_summary": scores_summary,
         "recovery_state": "unrecovered",
         "dense_structure": structure,
+        "compensation": ({"mode": "attention_output_ridge_sequential", "layers": compensation_rows}
+                         if compensation_rows is not None else None),
     })
     checkpoint_path = output / STAGE2_FILES.dense_unrecovered
     save_stage1_checkpoint(str(checkpoint_path), dense, metadata)
@@ -1028,7 +1210,22 @@ def densify(config: Mapping[str, Any], device: torch.device | None = None) -> Pa
         "detector_output_max_abs_diffs": diffs,
         "detector_outputs_note": "raw outputs compared on a synthetic input are diagnostics only; "
                                  "the iterative decoder chaotically amplifies FP reduction-order noise",
+        "compensation": compensation_rows,
+        "compensation_note": "equivalence gate is checked before the O-projection refit",
     })
+    wb = get_active_wandb_logger()
+    if wb is not None:
+        wb.update_summary({"stage2_dense": {
+            "P1": p1,
+            "P2": p2,
+            "D_A_actual": p1 - p2,
+            "B_remaining_before": budget_before,
+            "B_remaining_after": budget_after,
+            "per_layer_qk_width": structure["qk_widths"],
+            "per_layer_v_width": structure["v_widths"],
+            "masked_dense_equivalence": equivalence,
+            "detector_output_max_abs_diffs": diffs,
+        }})
     print(f"Wrote strict-reloadable Stage 2 dense checkpoint: {checkpoint_path}", flush=True)
     return checkpoint_path
 
@@ -1116,6 +1313,7 @@ def run_all(config: Mapping[str, Any], config_path: Path) -> None:
         evaluate_after(config, files=STAGE2_FILES, validate=False)
 
 
+@tracked_entrypoint("run_encoder_stage2", worker_commands=("__attn-lut-worker",))
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", nargs="?", help="Action or, for JSON action mode, a config file path")
@@ -1123,13 +1321,14 @@ def main() -> None:
     parser.add_argument("--config", type=Path, help="Unified Stage 2 JSON config")
     parser.add_argument("--round-index", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--round-output", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--batch-size", type=int, help=argparse.SUPPRESS)
     cli = parser.parse_args()
     if cli.command == "__attn-lut-worker":
         if cli.config is None or cli.round_index is None or cli.round_output is None:
             parser.error("attention LUT worker requires --config, --round-index, --round-output")
         config = read_json(cli.config)
         _validate_stage2_config(config, "__attn-lut-worker")
-        _profile_attn_lut_worker(config, cli.round_index, cli.round_output)
+        _profile_attn_lut_worker(config, cli.round_index, cli.round_output, cli.batch_size)
         return
     config_path = cli.config
     action = None
@@ -1155,26 +1354,30 @@ def main() -> None:
                                              "evidence_note": "Code execution does not imply experiment acceptance"})
         report(output, "running", action=action)
     try:
-        if action == "profile-attn-lut":
-            profile_attn_lut(config, config_path)
-        elif action == "calibrate":
-            calibrate(config)
-        elif action == "allocate":
-            allocate(config)
-        elif action == "densify":
-            densify(config)
-        elif action == "evaluate-before":
-            evaluate_before(config, files=STAGE2_FILES, validate=False)
-        elif action == "distill":
-            distill_stage1(config, files=STAGE2_FILES, validate=False)
-        elif action == "evaluate-after":
-            evaluate_after(config, files=STAGE2_FILES, validate=False)
-        elif action == "evaluate-epochs":
-            evaluate_epochs(config, files=STAGE2_FILES, validate=False)
-        else:
-            run_all(config, config_path)
+        with EncoderWandbLogger(config, stage="stage2", action=action):
+            if action == "profile-attn-lut":
+                profile_attn_lut(config, config_path)
+            elif action == "calibrate":
+                calibrate(config)
+            elif action == "allocate":
+                allocate(config)
+            elif action == "densify":
+                densify(config)
+            elif action == "evaluate-before":
+                evaluate_before(config, files=STAGE2_FILES, validate=False)
+            elif action == "distill":
+                distill_stage1(config, files=STAGE2_FILES, validate=False)
+            elif action == "evaluate-after":
+                evaluate_after(config, files=STAGE2_FILES, validate=False)
+            elif action == "evaluate-epochs":
+                evaluate_epochs(config, files=STAGE2_FILES, validate=False)
+            else:
+                run_all(config, config_path)
         if output is not None:
-            report(output, "completed", action=action)
+            status_path = output / "status.json"
+            status_state = read_json(status_path).get("state") if status_path.is_file() else None
+            if status_state != "completed_no_ap_evaluated":
+                report(output, "completed", action=action)
     except Exception as error:
         if output is not None:
             report(output, "failed", action=action, error=repr(error),

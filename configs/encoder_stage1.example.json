@@ -135,6 +135,16 @@
     "print_every_prune_round": true,
     "print_selected_channel_scores": true,
     "save_all_candidate_scores": true,
-    "save_raw_lut_samples": true
+    "save_raw_lut_samples": true,
+    "wandb": {
+      "enabled": true,
+      "mode": "auto",
+      "project": "PMDETR-Encoder",
+      "entity": null,
+      "name": null,
+      "group": null,
+      "tags": ["stage1", "mlp"],
+      "log_every_n_steps": 1
+    }
   }
 }

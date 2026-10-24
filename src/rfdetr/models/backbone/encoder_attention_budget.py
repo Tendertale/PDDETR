@@ -349,6 +349,89 @@ def allocation_report(lut: AttentionWidthLatencyLUT,
     }
 
 
+class NormalizedMultiBatchAttentionLUT:
+    """Adapter over per-batch attention LUTs for the single-LUT DP interface.
+
+    ``delta`` is the batch-mean of ``delta_b / baseline_b`` (a latency-ratio
+    change) and ``predict`` returns the batch-mean ratio, so callers pass
+    ``baseline_ms=1.0``.
+    """
+
+    def __init__(self, luts: Mapping[int, AttentionWidthLatencyLUT]):
+        if not luts:
+            raise ValueError("At least one attention LUT is required")
+        self.luts = {int(b): lut for b, lut in luts.items()}
+        self.baseline = {"mean_ms": 1.0, "p50_ms": 1.0}
+
+    def delta(self, block: int, kind: str, width: int, original_width: int,
+              statistic: str = "mean_ms") -> float:
+        return sum(lut.delta(block, kind, width, original_width, statistic) / lut.baseline[statistic]
+                   for lut in self.luts.values()) / len(self.luts)
+
+    def predict(self, qk_widths: Sequence[int], v_widths: Sequence[int],
+                original_qk: int, original_v: int, statistic: str = "mean_ms") -> float:
+        ratios = self.ratios(qk_widths, v_widths, original_qk, original_v, statistic)
+        return sum(ratios.values()) / len(ratios)
+
+    def ratios(self, qk_widths: Sequence[int], v_widths: Sequence[int],
+               original_qk: int, original_v: int, statistic: str = "mean_ms") -> dict[int, float]:
+        return {batch: lut.predict(qk_widths, v_widths, original_qk, original_v, statistic)
+                / lut.baseline[statistic] for batch, lut in self.luts.items()}
+
+
+def allocate_latency_constrained(
+    luts: Mapping[int, AttentionWidthLatencyLUT],
+    target_ratio_b: Mapping[int, float],
+    sens_qk: Sequence[Mapping[int, float]],
+    sens_v: Sequence[Mapping[int, float]],
+    budget_params: int,
+    unit_costs: Mapping[str, int],
+    heads: int,
+    step: int,
+    min_width: int,
+    original_width: int,
+    gamma_max: float = 1e3,
+    iterations: int = 40,
+) -> dict[str, object]:
+    """Minimum-sensitivity allocation whose per-batch LUT ratios meet the targets.
+
+    Bisection on ``gamma_cfg`` of the exact objective DP: larger gamma trades
+    latency gain for lower sensitivity, so the largest feasible gamma is kept.
+    Ratios are relative to each LUT baseline (the Stage 1 model). If even the
+    latency-only plan misses a target, that plan is returned as unreachable.
+    """
+    adapter = NormalizedMultiBatchAttentionLUT(luts)
+    common = dict(lut=adapter, sens_qk=sens_qk, sens_v=sens_v, budget_params=budget_params,
+                  unit_costs=unit_costs, heads=heads, step=step, min_width=min_width,
+                  original_width=original_width, baseline_ms=1.0)
+
+    def solve(gamma_cfg: float, mode: str) -> dict[str, object]:
+        result = allocate_attention_budget(**common, gamma_cfg=gamma_cfg, mode=mode)
+        ratios = adapter.ratios(result["qk_widths"], result["v_widths"], original_width, original_width)
+        result["predicted_ratio_b"] = {str(b): r for b, r in ratios.items()}
+        result["meets_targets"] = all(ratios[b] <= float(target_ratio_b[b]) for b in ratios)
+        return result
+
+    fastest = solve(0.0, "latency_only")
+    if not fastest["meets_targets"]:
+        fastest.update({"mode": "latency_constrained", "status": "TARGET_UNREACHABLE",
+                        "target_ratio_b": {str(b): float(v) for b, v in target_ratio_b.items()}})
+        return fastest
+    best = solve(float(gamma_max), "objective")
+    if not best["meets_targets"]:
+        low, high, best = 0.0, float(gamma_max), fastest
+        for _ in range(int(iterations)):
+            mid = (low + high) / 2
+            candidate = solve(mid, "objective")
+            if candidate["meets_targets"]:
+                low, best = mid, candidate
+            else:
+                high = mid
+    best.update({"mode": "latency_constrained", "status": "TARGET_REACHED",
+                 "target_ratio_b": {str(b): float(v) for b, v in target_ratio_b.items()}})
+    return best
+
+
 def _backbone(root: nn.Module) -> WindowedDinov2WithRegistersBackbone:
     matches = [m for m in root.modules() if isinstance(m, WindowedDinov2WithRegistersBackbone)]
     if len(matches) != 1:

@@ -34,6 +34,13 @@ from rfdetr.models.backbone.encoder_iterative import (
     Stage1PruningController,
     WindowScoreEMA,
 )
+from rfdetr.models.backbone.encoder_attention_budget import (
+    AttentionWidthLatencyLUT,
+    attention_mac_reduction_estimate,
+    attention_unit_costs,
+)
+from rfdetr.models.backbone.encoder_budget_allocator import MultiBatchLUT, plan_pipeline_budget
+from rfdetr.models.backbone.encoder_compensation import refit_mlp_fc2_sequential
 from rfdetr.models.backbone.encoder_feasibility import (
     lut_floor_by_budget,
     lut_floor_by_width,
@@ -52,7 +59,13 @@ from rfdetr.models.backbone.encoder_pruning import (
 )
 from rfdetr.models.backbone.encoder_scores import nvit_mlp_channel_scores
 from rfdetr.util.get_param_dicts import get_param_dict
+from rfdetr.util.experiment_tracking import tracked_entrypoint
 from rfdetr.util.training_progress import TrainingProgress
+from rfdetr.util.wandb_logger import (
+    EncoderWandbLogger,
+    get_active_wandb_logger,
+    validate_wandb_config,
+)
 from run_encoder_pruning_probe import dataset as evaluation_dataset
 from run_encoder_pruning_probe import load_detector, report, write_json
 from run_encoder_motivation import measure_ap
@@ -121,7 +134,99 @@ STAGE1_FILES = StageFiles(
 )
 
 
+def _is_v2(config: Mapping[str, Any]) -> bool:
+    return config.get("pipeline_version") == 2
+
+
+def _v2_batches(config: Mapping[str, Any]) -> list[int]:
+    return [int(b) for b in config["latency_context"]["batch_sizes"]]
+
+
+def _validate_config_v2(config: Mapping[str, Any], action: str) -> bool:
+    """Pipeline v2 checks. Returns True when the action is fully validated here."""
+    common = ["model_checkpoint", "output_dir", "seed", "model.resolution", "runtime.device",
+              "runtime.precision", "runtime.allow_tf32", "runtime.cudnn_benchmark",
+              "latency_context.batch_sizes", "latency_context.execution", "latency_context.scope"]
+    _require(config, common)
+    runtime = config["runtime"]
+    if (runtime["precision"] != "FP32" or runtime["allow_tf32"] is not False
+            or runtime["cudnn_benchmark"] is not False):
+        raise ValueError("Pipeline v2 requires FP32 with TF32 and cuDNN benchmark disabled")
+    batches = config["latency_context"]["batch_sizes"]
+    if (not isinstance(batches, list) or not batches
+            or any(type(b) is not int or b < 1 for b in batches) or len(set(batches)) != len(batches)):
+        raise ValueError("latency_context.batch_sizes must be distinct positive integers")
+    if config["latency_context"]["execution"] != "eager" or config["latency_context"]["scope"] != "encoder_forward":
+        raise ValueError("Pipeline v2 latency context is eager encoder_forward")
+    if action == "run-all":
+        raise ValueError("Pipeline v2 runs through scripts/run_encoder_pipeline.py, not run-all")
+    if action in {"profile-lut", "__lut-worker"}:
+        _require(config, ["latency_lut_path", "lut_profile.warmup_per_point",
+                          "lut_profile.measurements_per_point", "lut_profile.rounds",
+                          "lut_profile.seed", "lut_profile.width_start", "lut_profile.width_end",
+                          "lut_profile.width_step"])
+        profile = config["lut_profile"]
+        if "{batch}" not in str(config["latency_lut_path"]):
+            raise ValueError("Pipeline v2 latency_lut_path must contain a {batch} placeholder")
+        start, end, step = int(profile["width_start"]), int(profile["width_end"]), int(profile["width_step"])
+        if start != 1536 or step < 1 or end < 1 or (start - end) % step:
+            raise ValueError("lut_profile widths must descend from 1536 in exact steps")
+        if (type(profile["rounds"]) is not int or profile["rounds"] < 2
+                or int(profile["measurements_per_point"]) < 1 or int(profile["warmup_per_point"]) < 0):
+            raise ValueError("LUT rounds, counts are invalid")
+        return True
+    if action == "plan-budget":
+        _require(config, ["latency_lut_path", "attention_plan_lut_path", "pipeline_budget_path",
+                          "budget.target_latency_ratio", "budget.param_reduction_cap",
+                          "budget.attn_min_width", "budget.attn_step",
+                          "pruning.min_mlp_width", "pruning.granularity_mlp"])
+        if "{batch}" not in str(config["attention_plan_lut_path"]):
+            raise ValueError("attention_plan_lut_path must contain a {batch} placeholder")
+        if not 0 < float(config["budget"]["target_latency_ratio"]) <= 1:
+            raise ValueError("budget.target_latency_ratio must be in (0, 1]")
+        if not 0 < float(config["budget"]["param_reduction_cap"]) < 1:
+            raise ValueError("budget.param_reduction_cap must be in (0, 1)")
+        return True
+    _validate_config({k: v for k, v in config.items() if k != "pipeline_version"}, "densify")
+    if action == "prune":
+        _require(config, ["coco_root", "latency_lut_path", "pipeline_budget_path",
+                          "budget.param_reduction_cap", "training_data.split",
+                          "stage1_training.batch_size", "stage1_training.max_data_epochs",
+                          "stage1_training.max_optimizer_steps", "stage1_training.lr_encoder",
+                          "stage1_training.weight_decay", "stage1_training.layer_decay",
+                          "stage1_training.component_decay", "stage1_training.clip_max_norm",
+                          "stage1_training.lambda_feature_prune", "pruning.score_window_steps",
+                          "pruning.score_ema_decay", "pruning.granularity_mlp",
+                          "pruning.min_mlp_width", "pruning.max_prune_rounds", "pruning.selection",
+                          "teacher.feature_eps"])
+        pruning = config["pruning"]
+        if pruning.get("object") != "mlp_only" or pruning.get("score") != "nvit_mlp_squared_weight_gradient":
+            raise ValueError("Stage 1 prunes MLP channels with squared weight-gradient scores")
+        if pruning["selection"] not in {"latency_normalized", "lowest_score"}:
+            raise ValueError("pruning.selection must be latency_normalized or lowest_score")
+        granularity, minimum = int(pruning["granularity_mlp"]), int(pruning["min_mlp_width"])
+        if granularity < 1 or minimum < granularity or (1536 - minimum) % granularity:
+            raise ValueError("min_mlp_width must be reachable from 1536 in granularity steps")
+        if int(config["stage1_training"]["max_optimizer_steps"]) > 28_800:
+            raise ValueError("Stage 1 pruning is limited to 28,800 optimizer steps")
+        if int(config["stage1_training"].get("grad_accum_steps", 1)) != 1:
+            raise ValueError("Stage 1 pruning requires grad_accum_steps=1")
+        return True
+    if action == "compensate-ls":
+        _require(config, ["coco_root", "compensation.calib_images", "compensation.holdout_images",
+                          "compensation.seed", "compensation.lam_rel_grid", "compensation.batch_size",
+                          "evaluation.dataset"])
+        grid = config["compensation"]["lam_rel_grid"]
+        if not isinstance(grid, list) or not grid or any(float(v) <= 0 for v in grid):
+            raise ValueError("compensation.lam_rel_grid must hold positive values")
+        return True
+    return False
+
+
 def _validate_config(config: Mapping[str, Any], action: str) -> None:
+    validate_wandb_config(config)
+    if _is_v2(config) and _validate_config_v2(config, action):
+        return
     common = ["model_checkpoint", "output_dir", "seed", "model.resolution", "runtime.device",
               "runtime.precision", "runtime.allow_tf32", "runtime.cudnn_benchmark"]
     if action in {"profile-lut", "__lut-worker"}:
@@ -327,6 +432,42 @@ def _validate_config(config: Mapping[str, Any], action: str) -> None:
                 or config["recovery"].get("schedule") != "cosine"
                 or config["recovery"].get("freeze_structure") is not True):
             raise ValueError("Stage 1 recovery uses fixed-structure AdamW with cosine decay")
+        resume_mode = config["recovery"].get("resume_mode")
+        if (resume_mode is not None
+                and str(resume_mode) not in {"exact", "extend_restart", "extend_constant"}):
+            raise ValueError("recovery.resume_mode must be 'exact', 'extend_restart', or 'extend_constant'")
+        resume_overrides = config["recovery"].get("resume_overrides")
+        if resume_overrides is not None:
+            if not isinstance(resume_overrides, Mapping) or set(resume_overrides) - {"resume_lr_scale"}:
+                raise ValueError("recovery.resume_overrides may contain resume_lr_scale only")
+            scale = resume_overrides.get("resume_lr_scale")
+            if (scale is not None
+                    and (not isinstance(scale, (int, float)) or isinstance(scale, bool)
+                         or not math.isfinite(float(scale)) or float(scale) <= 0)):
+                raise ValueError("recovery.resume_overrides.resume_lr_scale must be a finite positive number")
+        output_kd = config["recovery"].get("output_kd")
+        if output_kd is not None:
+            if not isinstance(output_kd, Mapping) or set(output_kd) - {
+                    "enabled", "weight", "score_threshold", "max_pseudo"}:
+                raise ValueError("recovery.output_kd may contain enabled, weight, score_threshold, max_pseudo")
+            if ("enabled" in output_kd and type(output_kd["enabled"]) is not bool):
+                raise ValueError("recovery.output_kd.enabled must be true or false")
+            if "weight" in output_kd and (not isinstance(output_kd["weight"], (int, float))
+                                          or isinstance(output_kd["weight"], bool)
+                                          or not math.isfinite(float(output_kd["weight"]))
+                                          or float(output_kd["weight"]) < 0):
+                raise ValueError("recovery.output_kd.weight must be finite and nonnegative")
+            if ("score_threshold" in output_kd
+                    and (not isinstance(output_kd["score_threshold"], (int, float))
+                         or isinstance(output_kd["score_threshold"], bool)
+                         or not 0 < float(output_kd["score_threshold"]) < 1)):
+                raise ValueError("recovery.output_kd.score_threshold must be in (0, 1)")
+            if ("max_pseudo" in output_kd
+                    and (type(output_kd["max_pseudo"]) is not int or output_kd["max_pseudo"] < 1)):
+                raise ValueError("recovery.output_kd.max_pseudo must be a positive integer")
+            if output_kd.get("enabled") is True:
+                _require(config, ["recovery.output_kd.weight", "recovery.output_kd.score_threshold",
+                                  "recovery.output_kd.max_pseudo"])
     if action in {"evaluate-before", "evaluate-after", "evaluate-epochs", "run-all"}:
         _require(config, ["coco_root", "evaluation.dataset", "evaluation.image_limit"])
         if "max_absolute_ap_drop" not in config["evaluation"]:
@@ -600,8 +741,19 @@ def _sync(device: torch.device) -> None:
         torch.cuda.synchronize(device)
 
 
-def _profile_context(config: Mapping[str, Any], device: torch.device) -> dict[str, Any]:
-    context = dict(config["budget"]["baseline_context"])
+def _profile_context(config: Mapping[str, Any], device: torch.device,
+                     batch: int | None = None) -> dict[str, Any]:
+    if _is_v2(config):
+        runtime = config["runtime"]
+        resolution = int(config["model"]["resolution"])
+        context = {"device": runtime["device"], "input_shape": [int(batch), 3, resolution, resolution],
+                   "batch_size": int(batch), "precision": runtime["precision"],
+                   "allow_tf32": bool(runtime["allow_tf32"]),
+                   "cudnn_benchmark": bool(runtime["cudnn_benchmark"]),
+                   "scope": "encoder_forward", "statistic": "mean",
+                   "execution": config["latency_context"]["execution"]}
+    else:
+        context = dict(config["budget"]["baseline_context"])
     context["device_name"] = _device_name(device)
     context["device_index"] = device.index if device.type == "cuda" else None
     context["input_shape"] = [int(value) for value in context["input_shape"]]
@@ -610,9 +762,10 @@ def _profile_context(config: Mapping[str, Any], device: torch.device) -> dict[st
 
 
 @torch.no_grad()
-def _profile_lut_worker(config: Mapping[str, Any], round_index: int, output_path: Path) -> None:
+def _profile_lut_worker(config: Mapping[str, Any], round_index: int, output_path: Path,
+                        batch: int | None = None) -> None:
     device, seed = _configure_runtime(config)
-    context = _profile_context(config, device)
+    context = _profile_context(config, device, batch)
     profile = config["lut_profile"]
     start, end, step = int(profile["width_start"]), int(profile["width_end"]), int(profile["width_step"])
     if start < end or (start - end) % step:
@@ -649,7 +802,8 @@ def _profile_lut_worker(config: Mapping[str, Any], round_index: int, output_path
                      "mean_ms": statistics.mean(samples), "p50_ms": statistics.median(samples)})
         del candidate
         if point_index % 10 == 0 or point_index == len(points):
-            print(json.dumps({"phase": "lut_profile", "round": round_index + 1,
+            print(json.dumps({"phase": "lut_profile", "batch": context["batch_size"],
+                              "round": round_index + 1,
                               "completed": point_index, "total": len(points)}), flush=True)
     write_json(output_path, {"round": round_index + 1, "seed": int(profile["seed"]) + round_index,
                              "context": context, "order": [list(point) for point in points], "entries": rows})
@@ -659,13 +813,32 @@ def profile_lut(config: Mapping[str, Any], config_path: Path) -> Path:
     _validate_config(config, "profile-lut")
     output_dir = Path(config["output_dir"])
     output_dir.mkdir(parents=True, exist_ok=True)
+    if not _is_v2(config):
+        return _profile_lut_batch(config, config_path, None, output_dir)
+    target = None
+    for batch in _v2_batches(config):
+        target = Path(str(config["latency_lut_path"]).format(batch=batch))
+        if target.is_file():
+            print(f"MLP width LUT for batch {batch} already exists: {target}", flush=True)
+            continue
+        _profile_lut_batch(config, config_path, batch, output_dir)
+    return target
+
+
+def _profile_lut_batch(config: Mapping[str, Any], config_path: Path, batch: int | None,
+                       output_dir: Path) -> Path:
     rounds = int(config["lut_profile"]["rounds"])
     script = Path(__file__).resolve()
     round_paths = []
+    suffix = "" if batch is None else f"_b{batch}"
     for round_index in range(rounds):
-        round_path = output_dir / f"lut_round_{round_index + 1}.json"
+        round_path = output_dir / f"lut_round{suffix}_{round_index + 1}.json"
         command = [sys.executable, str(script), "__lut-worker", "--config", str(config_path.resolve()),
                    "--round-index", str(round_index), "--round-output", str(round_path)]
+        if batch is not None:
+            command += ["--batch-size", str(batch)]
+        print(f"[lut] batch={batch if batch is not None else 'config'} round {round_index + 1}/{rounds}",
+              flush=True)
         subprocess.run(command, cwd=ROOT, check=True)
         round_paths.append(round_path)
     payloads = [read_json(path) for path in round_paths]
@@ -708,7 +881,10 @@ def profile_lut(config: Mapping[str, Any], config_path: Path) -> Path:
         means = [float(item["mean_ms"]) for item in row]
         noise[str(block)] = {"process_mean_std_ms": statistics.stdev(means) if len(means) > 1 else 0.0,
                              "process_mean_range_ms": max(means) - min(means)}
-    target = Path(config["latency_lut_path"]) if config.get("latency_lut_path") else output_dir / "mlp_width_lut.json"
+    if batch is not None:
+        target = Path(str(config["latency_lut_path"]).format(batch=batch))
+    else:
+        target = Path(config["latency_lut_path"]) if config.get("latency_lut_path") else output_dir / "mlp_width_lut.json"
     target.parent.mkdir(parents=True, exist_ok=True)
     write_json(target, {"format_version": 1, "context": first_context, "entries": entries,
                         "round_files": [str(path.resolve()) for path in round_paths],
@@ -747,16 +923,159 @@ def _load_lut(config: Mapping[str, Any], device: torch.device) -> tuple[MLPWidth
     return lut, path
 
 
+def _load_multi_lut(config: Mapping[str, Any], device: torch.device,
+                    min_width: int, step: int) -> MultiBatchLUT:
+    luts = {}
+    for batch in _v2_batches(config):
+        path = Path(str(config["latency_lut_path"]).format(batch=batch))
+        if not path.is_file():
+            raise FileNotFoundError(f"MLP width LUT does not exist: {path}")
+        lut = MLPWidthLatencyLUT.load(path)
+        if lut.device_name != _device_name(device):
+            raise ValueError(f"LUT {path} was profiled on {lut.device_name}, not {_device_name(device)}")
+        for block in range(12):
+            for width in range(1536, int(min_width) - 1, -int(step)):
+                lut._value(block, width, "mean_ms")
+        luts[batch] = lut
+    return MultiBatchLUT(luts)
+
+
+def plan_budget(config: Mapping[str, Any]) -> dict[str, Any]:
+    """Pipeline v2 allocator S0: feasibility and Stage 1 / Stage 2 split."""
+    _validate_config(config, "plan-budget")
+    device, _seed = _configure_runtime(config)
+    budget = config["budget"]
+    pruning = config["pruning"]
+    mlut = _load_multi_lut(config, device, int(pruning["min_mlp_width"]), int(pruning["granularity_mlp"]))
+    attention = {}
+    for batch in mlut.batches:
+        path = Path(str(config["attention_plan_lut_path"]).format(batch=batch))
+        if not path.is_file():
+            raise FileNotFoundError(f"Attention planning LUT does not exist: {path}")
+        attention[batch] = AttentionWidthLatencyLUT.load(path)
+    lut = MultiBatchLUT(mlut.mlp, attention)
+    _model, backbone, _args, _info = _load_source(config, device)
+    heads = int(backbone.encoder.layer[0].attention.attention.num_attention_heads)
+    plan = plan_pipeline_budget(
+        lut, float(budget["target_latency_ratio"]), float(budget["param_reduction_cap"]),
+        count_encoder_parameters(backbone), 2 * int(backbone.config.hidden_size) + 1,
+        attention_unit_costs(backbone), heads,
+        int(pruning["min_mlp_width"]), int(pruning["granularity_mlp"]),
+        int(budget["attn_min_width"]), int(budget["attn_step"]))
+    resolution = int(config["model"]["resolution"])
+    widths = plan["reference_widths"]
+    mlp_macs = mac_reduction_estimate(backbone, (resolution, resolution), widths["mlp"])
+    attn_macs = attention_mac_reduction_estimate(backbone, (resolution, resolution), widths["qk"], widths["v"])
+    plan["mac_reduction_est"] = {"mlp": mlp_macs["mac_reduction_ratio"],
+                                 "attention": attn_macs["mac_reduction_ratio"],
+                                 "total": mlp_macs["mac_reduction_ratio"] + attn_macs["mac_reduction_ratio"],
+                                 "evidence": "ESTIMATE"}
+    used = plan["stage1_quota"]["param_cap"] + plan["floor_plan"]["parameters"]["attn"]
+    plan["param_reduction_est"] = used / plan["encoder_parameters"]
+    plan["lut_files"] = {"mlp": str(config["latency_lut_path"]),
+                         "attention_plan": str(config["attention_plan_lut_path"])}
+    target = Path(config["pipeline_budget_path"])
+    target.parent.mkdir(parents=True, exist_ok=True)
+    write_json(target, plan)
+    print(json.dumps({"phase": "plan_budget", "status": plan["status"],
+                      "floor_max_ratio": plan["floor_plan"]["max_ratio"],
+                      "stage1_quota": plan["stage1_quota"],
+                      "reference_widths": widths}, ensure_ascii=False), flush=True)
+    if not plan["feasible"] and budget.get("allow_infeasible_target") is not True:
+        report(Path(config["output_dir"]), "TARGET_INFEASIBLE_BY_DESIGN",
+               floor_max_ratio=plan["floor_plan"]["max_ratio"])
+        raise ValueError(f"Target {budget['target_latency_ratio']} is below the design floor "
+                         f"{plan['floor_plan']['max_ratio']:.4f}")
+    return plan
+
+
+def _image_batches(data: Any, indices: Sequence[int], batch_size: int):
+    def generate():
+        for start in range(0, len(indices), batch_size):
+            yield torch.stack([data[i][0] for i in indices[start:start + batch_size]])
+    return generate
+
+
+def compensate_stage1(config: Mapping[str, Any]) -> dict[str, Any]:
+    """Pipeline v2: sequential ridge refit of every dense fc2 after Stage 1 densify.
+
+    The compensated model replaces the dense checkpoint only if its complete
+    val2017 AP is higher than the uncompensated one (ap_before.json).
+    """
+    _validate_config(config, "compensate-ls")
+    output = Path(config["output_dir"])
+    record_path = output / "stage1_compensation.json"
+    if record_path.is_file():
+        print(f"Stage 1 compensation already decided: {record_path}", flush=True)
+        return read_json(record_path)
+    device, _seed = _configure_runtime(config)
+    dense_path = output / STAGE1_FILES.dense_unrecovered
+    before_path = output / STAGE1_FILES.ap_before
+    if not dense_path.is_file() or not before_path.is_file():
+        raise FileNotFoundError("compensate-ls needs the dense checkpoint and ap_before.json")
+    comp = config["compensation"]
+    student, student_bb, args, payload = _load_dense_model(config, dense_path, device)
+    _source, source_bb, _sargs, _sinfo = _load_source(config, device)
+    resolution = int(config["model"]["resolution"])
+    train = evaluation_dataset(Path(config["coco_root"]), "train", resolution)
+    count = int(comp["calib_images"]) + int(comp["holdout_images"])
+    indices = random.Random(int(comp["seed"])).sample(range(len(train)), count)
+    calib = _image_batches(train, indices[:int(comp["calib_images"])], int(comp["batch_size"]))
+    holdout = _image_batches(train, indices[int(comp["calib_images"]):], int(comp["batch_size"]))
+    print(f"[stage1/compensate] ridge refit of 12 fc2 layers on {comp['calib_images']} calib / "
+          f"{comp['holdout_images']} holdout train images", flush=True)
+    rows = refit_mlp_fc2_sequential(student_bb, source_bb, calib, holdout,
+                                    [float(v) for v in comp["lam_rel_grid"]], device,
+                                    log=lambda line: print(line, flush=True))
+    ls_path = output / "stage1_dense_unrecovered_ls.pth"
+    ls_payload = {key: value for key, value in payload.items()
+                  if key not in {"full_detector_state_dict", "optimizer_state", "scheduler_state", "rng_state"}}
+    ls_payload["compensation"] = {"mode": "ridge_local_sequential", "layers": rows,
+                                  "calib_images": int(comp["calib_images"]),
+                                  "holdout_images": int(comp["holdout_images"])}
+    save_stage1_checkpoint(str(ls_path), student, ls_payload)
+    val = evaluation_dataset(Path(config["coco_root"]), "val", resolution)
+    print("[stage1/compensate] evaluating the compensated model on complete val2017", flush=True)
+    result = measure_ap(student, args, val, len(val), device, output, "stage1_unrecovered_ls")
+    before = read_json(before_path)
+    ap_pre = before["candidate_result"]["metrics"]["AP"]
+    ap_ls = result["metrics"]["AP"]
+    use_ls = ap_ls is not None and ap_pre is not None and ap_ls > ap_pre
+    if use_ls:
+        dense_path.replace(output / "stage1_dense_unrecovered_prels.pth")
+        ls_path.replace(dense_path)
+        before_path.replace(output / "ap_before_prels.json")
+        baseline_ap = before["baseline"]["metrics"]["AP"]
+        updated = dict(before)
+        updated.update({"candidate_result": result, "ap_drop_pp": baseline_ap - ap_ls,
+                        "compensation": "ridge_local_sequential"})
+        write_json(before_path, updated)
+    record = {"ap_before_compensation": ap_pre, "ap_after_compensation": ap_ls,
+              "selected": "compensated" if use_ls else "uncompensated",
+              "layers": rows, "evidence": "MEASURED_AP_VAL2017"}
+    write_json(record_path, record)
+    print(f"[stage1/compensate] AP {ap_pre} -> {ap_ls}; selected {record['selected']}", flush=True)
+    return record
+
+
 def _training_metadata(config: Mapping[str, Any], backbone: torch.nn.Module, source_path: Path,
                        controller: Stage1PruningController,
                        stop_state: str, optimizer_steps: int, lut: MLPWidthLatencyLUT,
-                       lut_path: Path, predicted_mean: float, predicted_p50: float) -> dict[str, Any]:
+                       lut_path: Path, predicted_mean: float, predicted_p50: float,
+                       v2_latency: Mapping[str, Any] | None = None) -> dict[str, Any]:
     plan = controller.dense_plan()
     widths = controller.widths
     attentions = [layer.attention.attention for layer in backbone.encoder.layer]
     p0 = controller.budget.original_parameters
     p1_est = p0 - controller.budget.used
-    return {
+    if v2_latency is not None:
+        baseline_mean = baseline_p50 = float(v2_latency["baseline_ms"])
+        target_ratio = float(v2_latency["target_latency_ratio"])
+    else:
+        baseline_mean = float(config["budget"]["baseline_latency_mean_ms"])
+        baseline_p50 = float(config["budget"]["baseline_latency_p50_ms"])
+        target_ratio = float(config["budget"]["target_latency_ratio"])
+    record = {
         "format_version": 1,
         "stage": "stage1_masked_training",
         "source_model_name": "RF-DETR Medium / DINOv2 Small",
@@ -778,13 +1097,13 @@ def _training_metadata(config: Mapping[str, Any], backbone: torch.nn.Module, sou
         "B_stage1_cap": controller.budget.stage1_cap,
         "B_stage1_remaining": controller.budget.remaining,
         "B_remaining": controller.budget.total - controller.budget.used,
-        "baseline_latency_mean_ms": float(config["budget"]["baseline_latency_mean_ms"]),
-        "baseline_latency_p50_ms": float(config["budget"]["baseline_latency_p50_ms"]),
-        "target_latency_ratio": float(config["budget"]["target_latency_ratio"]),
+        "baseline_latency_mean_ms": baseline_mean,
+        "baseline_latency_p50_ms": baseline_p50,
+        "target_latency_ratio": target_ratio,
         "predicted_latency_mean_ms": predicted_mean,
         "predicted_latency_p50_ms": predicted_p50,
-        "predicted_latency_ratio": predicted_mean / float(config["budget"]["baseline_latency_mean_ms"]),
-        "predicted_speedup": float(config["budget"]["baseline_latency_mean_ms"]) / predicted_mean,
+        "predicted_latency_ratio": predicted_mean / baseline_mean,
+        "predicted_speedup": baseline_mean / predicted_mean,
         "stop_state": stop_state,
         "optimizer_steps": optimizer_steps,
         "prune_rounds": controller.prune_rounds,
@@ -792,8 +1111,12 @@ def _training_metadata(config: Mapping[str, Any], backbone: torch.nn.Module, sou
                             "training_data": config["training_data"], "pruning": config["pruning"]},
         "lut_path": str(lut_path.resolve()),
         "lut_context": lut.context,
+        "evidence_type": "DESIGN_PREDICTION_NOT_FINAL_MEASUREMENT",
         "recovery_state": "unrecovered",
     }
+    if v2_latency is not None:
+        record["pipeline_v2"] = dict(v2_latency)
+    return record
 
 
 def _stage1_feasibility(config: Mapping[str, Any], lut: MLPWidthLatencyLUT,
@@ -845,6 +1168,9 @@ def feasibility(config: Mapping[str, Any]) -> dict[str, Any]:
     record = _stage1_feasibility(config, lut, backbone)
     record["lut_path"] = str(lut_path.resolve())
     write_json(output / "stage1_feasibility.json", record)
+    wb = get_active_wandb_logger()
+    if wb is not None:
+        wb.update_summary({"feasibility": record})
     return record
 
 
@@ -853,10 +1179,21 @@ def prune_stage1(config: Mapping[str, Any]) -> None:
     output = Path(config["output_dir"])
     output.mkdir(parents=True, exist_ok=True)
     device, _seed = _configure_runtime(config)
-    lut, lut_path = _load_lut(config, device)
-    baseline_mean = float(config["budget"]["baseline_latency_mean_ms"])
-    baseline_p50 = float(config["budget"]["baseline_latency_p50_ms"])
-    target_ratio = float(config["budget"]["target_latency_ratio"])
+    v2 = _is_v2(config)
+    if v2:
+        pipeline_plan = read_json(config["pipeline_budget_path"])
+        quota = {int(b): float(r) for b, r in pipeline_plan["stage1_quota"]["latency_ratio_b"].items()}
+        lut = _load_multi_lut(config, device, int(config["pruning"]["min_mlp_width"]),
+                              int(config["pruning"]["granularity_mlp"]))
+        lut_path = Path(str(config["latency_lut_path"]))
+        primary_batch = max(lut.batches)
+        baseline_mean = baseline_p50 = lut.t0[primary_batch]
+        target_ratio = min(1.0, max(quota.values()))
+    else:
+        lut, lut_path = _load_lut(config, device)
+        baseline_mean = float(config["budget"]["baseline_latency_mean_ms"])
+        baseline_p50 = float(config["budget"]["baseline_latency_p50_ms"])
+        target_ratio = float(config["budget"]["target_latency_ratio"])
     settings = config["stage1_training"]
     pruning = config["pruning"]
     source_path = Path(config["model_checkpoint"])
@@ -878,15 +1215,21 @@ def prune_stage1(config: Mapping[str, Any]) -> None:
         raise ValueError(f"max_optimizer_steps={max_steps} exceeds configured training data capacity {available_steps}")
     widths = _widths(student_backbone)
     p0 = count_encoder_parameters(student_backbone)
-    budget = Stage1Budget(
-        p0,
-        float(config["budget"]["target_param_reduction_ratio"]),
-        float(config["budget"]["attention_reserve_fraction_of_deletion_budget"]),
-        int(config["budget"]["attention_reserve_min_parameters"]),
-    )
-    floor = _stage1_feasibility(config, lut, student_backbone)
+    if v2:
+        budget = Stage1Budget(p0, float(config["budget"]["param_reduction_cap"]), 0.0, 0,
+                              stage1_cap=int(pipeline_plan["stage1_quota"]["param_cap"]))
+        floor = {"floor_ratio_budget": pipeline_plan["floor_plan"]["max_ratio"],
+                 "feasible": bool(pipeline_plan["feasible"])}
+    else:
+        budget = Stage1Budget(
+            p0,
+            float(config["budget"]["target_param_reduction_ratio"]),
+            float(config["budget"]["attention_reserve_fraction_of_deletion_budget"]),
+            int(config["budget"]["attention_reserve_min_parameters"]),
+        )
+        floor = _stage1_feasibility(config, lut, student_backbone)
     allow_infeasible = config["budget"].get("allow_infeasible_target")
-    if not floor["feasible"]:
+    if not v2 and not floor["feasible"]:
         if allow_infeasible is False:
             report(output, "TARGET_INFEASIBLE_BY_DESIGN",
                    floor_ratio_budget=floor["floor_ratio_budget"],
@@ -914,9 +1257,21 @@ def prune_stage1(config: Mapping[str, Any]) -> None:
     feature_epsilon = float(config["teacher"].get("feature_eps", 1e-6))
     if feature_epsilon <= 0:
         raise ValueError("teacher.feature_eps must be positive")
-    predicted_mean = lut.predict_mean(widths, widths, baseline_mean)
-    predicted_p50 = lut.predict_p50(widths, widths, baseline_p50)
-    stop_state = controller.stop_state(predicted_mean / baseline_mean, 0, max_steps)
+    def predict(current: Sequence[int]) -> tuple[float, float, dict[int, float] | None]:
+        if v2:
+            ratios_b = lut.ratios(current)
+            ratio = max(ratios_b.values())
+            return ratio * baseline_mean, ratio * baseline_p50, ratios_b
+        return (lut.predict_mean(current, widths, baseline_mean),
+                lut.predict_p50(current, widths, baseline_p50), None)
+
+    def current_stop(ratios_b: dict[int, float] | None, ratio: float, steps: int) -> str | None:
+        if v2:
+            return controller.stop_state_v2(ratios_b, quota, steps, max_steps)
+        return controller.stop_state(ratio, steps, max_steps)
+
+    predicted_mean, predicted_p50, predicted_ratios_b = predict(widths)
+    stop_state = current_stop(predicted_ratios_b, predicted_mean / baseline_mean, 0)
     optimizer_steps = 0
     window_index = 0
     output_path = output
@@ -925,13 +1280,17 @@ def prune_stage1(config: Mapping[str, Any]) -> None:
     rounds_path = output_path / "stage1_prune_rounds.jsonl"
 
     def finish_window(candidate_stream, round_stream) -> bool:
-        nonlocal window_index, stop_state, predicted_mean, predicted_p50
+        nonlocal window_index, stop_state, predicted_mean, predicted_p50, predicted_ratios_b
         window_index += 1
         ema.finish_window()
         legal = controller.legal_groups()
         for candidate in legal:
             write_record(candidate_stream, {"score_window": window_index, **candidate})
-        selected = controller.select_lowest_group()
+        if v2 and pruning["selection"] == "latency_normalized":
+            selected = controller.select_latency_normalized_group(
+                lut.mean_normalized_mlp_saving, epsilon=1e-6)
+        else:
+            selected = controller.select_lowest_group()
         action = None
         selected_scores = None
         if selected is not None and int(pruning["max_groups_per_round"]) > 0:
@@ -944,15 +1303,17 @@ def prune_stage1(config: Mapping[str, Any]) -> None:
             action["group_score"] = float(selected["score"])
             action["channel_ema_scores"] = selected_scores
             action["score_window"] = window_index
+            if "latency_saving" in selected:
+                action["latency_saving_ratio"] = selected["latency_saving"]
+                action["selection_value"] = selected["selection_value"]
         current_widths = controller.widths
-        predicted_mean = lut.predict_mean(current_widths, widths, baseline_mean)
-        predicted_p50 = lut.predict_p50(current_widths, widths, baseline_p50)
+        predicted_mean, predicted_p50, predicted_ratios_b = predict(current_widths)
         ratio = predicted_mean / baseline_mean
         budget_state = controller.snapshot()
-        alpha = float(config["budget"]["alpha"])
-        beta = float(config["budget"]["beta"])
+        alpha = float(config["budget"].get("alpha", 1.0))
+        beta = float(config["budget"].get("beta", 0.0))
         cost = alpha * ratio + beta * (budget_state["P_active_est"] / p0)
-        stop_state = controller.stop_state(ratio, optimizer_steps, max_steps)
+        stop_state = current_stop(predicted_ratios_b, ratio, optimizer_steps)
         row = {
             "score_window": window_index,
             "optimizer_steps": optimizer_steps,
@@ -970,8 +1331,38 @@ def prune_stage1(config: Mapping[str, Any]) -> None:
             "stop_state": stop_state,
             "evidence_type": "DESIGN_PREDICTION_NOT_FINAL_MEASUREMENT",
         }
+        if predicted_ratios_b is not None:
+            row["predicted_latency_ratio_b"] = {str(b): r for b, r in predicted_ratios_b.items()}
+            row["stage1_quota_ratio_b"] = {str(b): r for b, r in quota.items()}
+            if action is not None:
+                print(f"[stage1/prune] round {controller.prune_rounds} block {action['block']} "
+                      f"width {action['width_before']}->{action['width_after']} predicted "
+                      + " ".join(f"b{b}={r:.4f}/{quota[b]:.4f}" for b, r in predicted_ratios_b.items()),
+                      flush=True)
         write_record(round_stream, row)
         report(output_path, "stage1_pruning", **row)
+        wb = get_active_wandb_logger()
+        if wb is not None:
+            round_metrics: dict[str, Any] = {
+                "prune_round/round": controller.prune_rounds,
+                "prune_round/score_window": window_index,
+                "prune_round/optimizer_steps": optimizer_steps,
+                "prune_round/predicted_latency_mean_ms": predicted_mean,
+                "prune_round/predicted_latency_p50_ms": predicted_p50,
+                "prune_round/predicted_latency_ratio": ratio,
+                "prune_round/predicted_speedup": baseline_mean / predicted_mean,
+                "prune_round/C_design": cost,
+                "prune_round/design_gain": 1.0 - cost,
+                "prune_round/B_stage1_used": budget_state["B_stage1_used"],
+                "prune_round/B_stage1_remaining": budget_state["B_stage1_remaining"],
+                "prune_round/P_active_est": budget_state["P_active_est"],
+            }
+            if action is not None:
+                round_metrics["prune_round/pruned_block"] = int(action["block"])
+                round_metrics["prune_round/group_score"] = float(action["group_score"])
+            wb.log(round_metrics)
+            wb.log_widths("prune_round/mlp_width", current_widths,
+                          step_metric={"prune_round/round": controller.prune_rounds})
         return stop_state is not None
 
     progress = TrainingProgress("stage1/prune")
@@ -1032,6 +1423,17 @@ def prune_stage1(config: Mapping[str, Any]) -> None:
                             "total_loss": float(loss.detach().cpu()),
                         }
                         write_record(loss_stream, loss_row)
+                        wb = get_active_wandb_logger()
+                        if wb is not None and wb.should_log_step(optimizer_steps):
+                            wb.log({
+                                "prune/optimizer_step": optimizer_steps,
+                                "prune/epoch": epoch + 1,
+                                "prune/detection_loss": loss_row["detection_loss"],
+                                "prune/feature_loss": loss_row["feature_loss"],
+                                "prune/feature_loss_plain": loss_row["feature_loss_plain"],
+                                "prune/total_loss": loss_row["total_loss"],
+                                "prune/prune_rounds": controller.prune_rounds,
+                            })
                         del outputs, detection, feature, loss, scores
                         window_stopped = False
                         if ema.steps >= int(pruning["score_window_steps"]):
@@ -1053,24 +1455,47 @@ def prune_stage1(config: Mapping[str, Any]) -> None:
                         if finish_window(candidate_stream, round_stream):
                             break
             if stop_state is None:
-                stop_state = controller.stop_state(predicted_mean / baseline_mean, optimizer_steps, max_steps)
+                stop_state = current_stop(predicted_ratios_b, predicted_mean / baseline_mean, optimizer_steps)
             if stop_state is None:
                 raise RuntimeError("Stage 1 exhausted its configured data without a stop state")
     finally:
         hook.remove()
 
+    v2_latency = None
+    if v2:
+        v2_latency = {"baseline_ms": baseline_mean, "primary_batch": primary_batch,
+                      "target_latency_ratio": target_ratio,
+                      "t0_ms_b": {str(b): t for b, t in lut.t0.items()},
+                      "predicted_latency_ratio_b": {str(b): r for b, r in predicted_ratios_b.items()},
+                      "stage1_quota_ratio_b": {str(b): r for b, r in quota.items()},
+                      "stage1_param_cap": int(pipeline_plan["stage1_quota"]["param_cap"]),
+                      "pipeline_budget_path": str(Path(config["pipeline_budget_path"]).resolve()),
+                      "selection": pruning["selection"]}
     metadata = _training_metadata(config, student_backbone, source_path,
                                   controller, stop_state, optimizer_steps, lut, lut_path,
-                                  predicted_mean, predicted_p50)
+                                  predicted_mean, predicted_p50, v2_latency)
     save_stage1_checkpoint(str(output_path / "stage1_masked.pth"), student, metadata)
-    write_json(output_path / "stage1_training_summary.json", {
+    summary_payload = {
         key: value for key, value in metadata.items() if key != "dense_plan"
     } | {"dense_plan": _json_plan(controller.dense_plan()),
          "feasibility_floor_ratio_budget": floor["floor_ratio_budget"],
          "infeasible_by_design": not floor["feasible"],
-         "allow_infeasible_target": allow_infeasible})
+         "allow_infeasible_target": allow_infeasible}
+    write_json(output_path / "stage1_training_summary.json", summary_payload)
+    wb = get_active_wandb_logger()
+    if wb is not None:
+        wb.update_summary({"stage1_prune": {
+            k: summary_payload.get(k) for k in (
+                "stop_state", "optimizer_steps", "prune_rounds", "per_layer_dense_width",
+                "P0", "P1_est", "D_M_est", "B_total", "B_reserved", "B_stage1_cap",
+                "B_stage1_remaining", "B_remaining", "predicted_latency_mean_ms",
+                "predicted_latency_p50_ms", "predicted_latency_ratio", "predicted_speedup",
+                "feasibility_floor_ratio_budget", "infeasible_by_design",
+            )
+        }})
     print(f"Stage 1 stopped: {stop_state}; steps={optimizer_steps}; rounds={controller.prune_rounds}", flush=True)
     if stop_state.startswith("TARGET_UNREACHABLE") and not config.get("densify", {}).get("evaluate_unreachable_dense", True):
+        report(output_path, "completed_without_dense_checkpoint", stop_state=stop_state)
         return
     densify_stage1(config, device=device)
 
@@ -1293,6 +1718,18 @@ def densify_stage1(config: Mapping[str, Any], device: torch.device | None = None
                                  "the iterative decoder chaotically amplifies FP reduction-order noise",
         "scope": ["exact_weight_equality", "four_encoder_outputs", "full_detector_outputs_diagnostic"],
     })
+    wb = get_active_wandb_logger()
+    if wb is not None:
+        wb.update_summary({"stage1_dense": {
+            "P0": int(payload["P0"]),
+            "P1": p1,
+            "D_M_actual": int(payload["P0"]) - p1,
+            "used_param_fraction_of_encoder": metadata["used_param_fraction_of_encoder"],
+            "B_remaining": metadata["B_remaining"],
+            "per_layer_dense_width": metadata["per_layer_dense_width"],
+            "masked_dense_equivalence": "PASS",
+            "detector_output_max_abs_diffs": detector_diffs,
+        }})
     print(f"Wrote strict-reloadable Stage 1 dense checkpoint: {checkpoint_path}", flush=True)
     return checkpoint_path
 
@@ -1363,6 +1800,9 @@ def evaluate_before(config: Mapping[str, Any], files: StageFiles = STAGE1_FILES,
         "user_acceptance": "PENDING",
     }
     write_json(output / files.ap_before, record)
+    wb = get_active_wandb_logger()
+    if wb is not None:
+        wb.log_ap_record("before_recovery", record, epoch=0)
     return record
 
 
@@ -1402,12 +1842,12 @@ def distill_stage1(config: Mapping[str, Any], files: StageFiles = STAGE1_FILES,
             config, resume_path, device, require_recovery_epochs=resume_epoch,
             loader=files.loader)
         saved_cfg = {key: value for key, value in dict(payload.get("recovery_config") or {}).items()
-                     if key not in {"epochs", "resume_from_epoch"}}
+                     if key not in {"epochs", "resume_from_epoch", "resume_mode", "resume_overrides"}}
         current_cfg = {key: value for key, value in recovery.items()
-                       if key not in {"epochs", "resume_from_epoch"}}
+                       if key not in {"epochs", "resume_from_epoch", "resume_mode", "resume_overrides"}}
         if saved_cfg != current_cfg:
             raise ValueError("Recovery config differs from the resumed checkpoint "
-                             "(epochs and resume_from_epoch excluded)")
+                             "(epochs, resume_from_epoch, resume_mode, resume_overrides excluded)")
         if payload.get("optimizer_state") is None:
             raise ValueError("Checkpoint holds no optimizer state; continuing it is a "
                              "warm restart, not a resume — start a new recovery output_dir")
@@ -1450,20 +1890,40 @@ def distill_stage1(config: Mapping[str, Any], files: StageFiles = STAGE1_FILES,
         optimizer.load_state_dict(payload["optimizer_state"])
         optimizer_steps = int(payload.get("recovery_optimizer_steps", 0))
         saved_epochs = int((payload.get("recovery_config") or {}).get("epochs") or resume_epoch)
+        resume_mode = recovery.get("resume_mode")
         if epochs > saved_epochs:
-            # Extending past the saved horizon: the old cosine already reached its
-            # T_max (LR exhausted/degenerate beyond it), so rebuild warmup+cosine
-            # over the remaining steps instead of restoring the spent scheduler.
-            remaining = int(updates_per_epoch) - optimizer_steps
-            cosine = torch.optim.lr_scheduler.CosineAnnealingLR(
-                optimizer, T_max=max(1, remaining), eta_min=0.0)
-            scheduler = (torch.optim.lr_scheduler.SequentialLR(
-                optimizer,
-                [torch.optim.lr_scheduler.LinearLR(
-                    optimizer, start_factor=1.0 / warmup_steps, total_iters=warmup_steps),
-                 cosine],
-                milestones=[warmup_steps]) if warmup_steps > 0 else cosine)
+            if resume_mode not in {"extend_restart", "extend_constant"}:
+                raise ValueError(
+                    f"recovery.epochs={epochs} exceeds the resumed horizon saved_epochs={saved_epochs}; "
+                    "set recovery.resume_mode to 'extend_restart' or 'extend_constant' explicitly")
+            if resume_mode == "extend_restart":
+                # Extending past the saved horizon: the old cosine already reached its
+                # T_max (LR exhausted/degenerate beyond it), so rebuild warmup+cosine
+                # over the remaining steps instead of restoring the spent scheduler.
+                remaining = int(updates_per_epoch) - optimizer_steps
+                cosine = torch.optim.lr_scheduler.CosineAnnealingLR(
+                    optimizer, T_max=max(1, remaining), eta_min=0.0)
+                scheduler = (torch.optim.lr_scheduler.SequentialLR(
+                    optimizer,
+                    [torch.optim.lr_scheduler.LinearLR(
+                        optimizer, start_factor=1.0 / warmup_steps, total_iters=warmup_steps),
+                     cosine],
+                    milestones=[warmup_steps]) if warmup_steps > 0 else cosine)
+            else:
+                # extend_constant: no warmup, no cosine; hold each group at
+                # resume_lr_scale * its initial_lr (initial_lr exists once any
+                # scheduler has run; fall back to the resumed group lr).
+                lr_scale = float((recovery.get("resume_overrides") or {}).get("resume_lr_scale", 1.0))
+                for group in optimizer.param_groups:
+                    base_lr = float(group.get("initial_lr", group["lr"]))
+                    group["lr"] = lr_scale * base_lr
+                    group["initial_lr"] = lr_scale * base_lr
+                scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lambda _step: 1.0)
         else:
+            if resume_mode not in {None, "exact"}:
+                raise ValueError(
+                    f"recovery.resume_mode={resume_mode!r} requires epochs > saved_epochs "
+                    f"({epochs} <= {saved_epochs})")
             scheduler.load_state_dict(payload["scheduler_state"])
         rng = payload.get("rng_state") or {}
         if rng.get("torch") is not None:
@@ -1474,6 +1934,11 @@ def distill_stage1(config: Mapping[str, Any], files: StageFiles = STAGE1_FILES,
             random.setstate(rng["random"])
         if rng.get("numpy") is not None:
             np.random.set_state(tuple(rng["numpy"]))
+        # Advance the loader's RandomSampler generator past the epochs already
+        # consumed so the resumed run sees the continuing batch order.
+        for _completed in range(resume_epoch):
+            for _indices in loader.batch_sampler:
+                pass
     if str(recovery.get("student_mode", "eval")) == "train":
         # train() activates group_detr aux queries (detector group count, higher
         # memory), dropout and DropPath (drop_path defaults to 0.0 here) on the
@@ -1483,18 +1948,40 @@ def distill_stage1(config: Mapping[str, Any], files: StageFiles = STAGE1_FILES,
     else:
         criterion.eval()
         student.eval()
+    output_kd = recovery.get("output_kd") or {}
+    kd_enabled = bool(output_kd.get("enabled", False))
+    kd_weight = float(output_kd.get("weight", 0.0))
+    kd_threshold = float(output_kd.get("score_threshold", 0.3))
+    kd_max_pseudo = int(output_kd.get("max_pseudo", 100))
+    num_queries = int(_teacher_args.num_queries)
+    teacher_capture, teacher_hook = (_feature_capture(teacher_backbone)
+                                     if kd_enabled else (None, None))
     progress = TrainingProgress(files.recovered_stage.replace("_dense_recovered", "") + "/recovery")
     try:
-        with (output / files.recovery_losses).open("w", encoding="utf-8") as loss_stream:
+        with (output / files.recovery_losses).open(
+                "a" if resume_epoch > 0 else "w", encoding="utf-8") as loss_stream:
+            if resume_epoch > 0:
+                write_record(loss_stream, {"event": "resume", "from_epoch": resume_epoch,
+                                           "mode": recovery.get("resume_mode") or "exact"})
             for epoch in range(resume_epoch, epochs):
                 optimizer.zero_grad(set_to_none=True)
                 pending = 0
+                epoch_loss_sums = {"total_loss": 0.0, "detection_loss": 0.0, "feature_loss": 0.0}
+                epoch_batches = 0
                 progress.start_epoch(epoch + 1, epochs, len(loader))
                 for batch_index, (image, targets) in enumerate(loader, 1):
                     image = image.to(device, non_blocking=True)
                     targets = [_move_target(target, device) for target in targets]
+                    teacher_outputs = None
                     with torch.no_grad():
-                        teacher_features = _features(teacher_backbone(image))
+                        if kd_enabled:
+                            teacher_capture.pop("features", None)
+                            teacher_outputs = teacher(image)
+                            teacher_features = teacher_capture.get("features")
+                        else:
+                            teacher_features = _features(teacher_backbone(image))
+                    if teacher_features is None:
+                        raise RuntimeError("Teacher Encoder forward hook did not capture four outputs")
                     capture.pop("features", None)
                     outputs = student(image, targets)
                     detection = _detector_loss(criterion, outputs, targets)
@@ -1505,6 +1992,26 @@ def distill_stage1(config: Mapping[str, Any], files: StageFiles = STAGE1_FILES,
                         student_features, teacher_features, feature_epsilon,
                         target=targets, fg_weight=fg_weight)
                     loss = detection + lambda_feature * feature
+                    pseudo = None
+                    if kd_enabled:
+                        # Pseudo labels: the first num_queries inference queries;
+                        # keep the top-scoring (<=max_pseudo) queries above the
+                        # threshold and supervise the student with the same
+                        # criterion against these pseudo targets.
+                        logits = teacher_outputs["pred_logits"][:, :num_queries]
+                        boxes_all = teacher_outputs["pred_boxes"][:, :num_queries]
+                        scores, labels = logits.sigmoid().max(dim=-1)
+                        pseudo_targets = []
+                        for batch_row in range(image.shape[0]):
+                            top_scores, top_idx = scores[batch_row].topk(
+                                min(kd_max_pseudo, scores.shape[1]))
+                            keep_mask = top_scores > kd_threshold
+                            pseudo_targets.append({
+                                "labels": labels[batch_row][top_idx][keep_mask].to(dtype=torch.long),
+                                "boxes": boxes_all[batch_row][top_idx][keep_mask],
+                            })
+                        pseudo = _detector_loss(criterion, outputs, pseudo_targets)
+                        loss = loss + kd_weight * pseudo
                     if not torch.isfinite(loss):
                         report(output, "FAILED_NONFINITE_LOSS", phase="recovery", epoch=epoch + 1,
                                optimizer_steps=optimizer_steps)
@@ -1519,8 +2026,13 @@ def distill_stage1(config: Mapping[str, Any], files: StageFiles = STAGE1_FILES,
                         "feature_loss_weighted": float(feature.detach().cpu()),
                         "total_loss": float(loss.detach().cpu()),
                     }
+                    if pseudo is not None:
+                        loss_row["pseudo_loss"] = float(pseudo.detach().cpu())
                     write_record(loss_stream, loss_row)
-                    del outputs, detection, feature, loss
+                    epoch_batches += 1
+                    for k_loss in ("total_loss", "detection_loss", "feature_loss"):
+                        epoch_loss_sums[k_loss] += loss_row[k_loss]
+                    del outputs, detection, feature, loss, pseudo, teacher_outputs
                     if pending == accumulation:
                         clip = float(recovery["clip_max_norm"])
                         if clip > 0:
@@ -1530,16 +2042,34 @@ def distill_stage1(config: Mapping[str, Any], files: StageFiles = STAGE1_FILES,
                         scheduler.step()
                         optimizer_steps += 1
                         pending = 0
-                    progress.update(batch_index, {
+                        wb = get_active_wandb_logger()
+                        if wb is not None and wb.should_log_step(optimizer_steps):
+                            step_metrics: dict[str, Any] = {
+                                "recovery/optimizer_step": optimizer_steps,
+                                "recovery/epoch": epoch + 1,
+                                "recovery/total_loss": loss_row["total_loss"],
+                                "recovery/detection_loss": loss_row["detection_loss"],
+                                "recovery/feature_loss": loss_row["feature_loss"],
+                                "recovery/feature_loss_plain": loss_row["feature_loss_plain"],
+                                "recovery/lr": float(optimizer.param_groups[0]["lr"]),
+                            }
+                            if "pseudo_loss" in loss_row:
+                                step_metrics["recovery/pseudo_loss"] = loss_row["pseudo_loss"]
+                            wb.log(step_metrics)
+                    progress_losses = {
                         "loss": loss_row["total_loss"],
                         "det_loss": loss_row["detection_loss"],
                         "feat_loss": loss_row["feature_loss"],
-                    }, detail=f"optimizer_step={optimizer_steps} "
-                              f"grad_accum={pending}/{accumulation}")
+                    }
+                    if "pseudo_loss" in loss_row:
+                        progress_losses["pseudo_loss"] = loss_row["pseudo_loss"]
+                    progress.update(batch_index, progress_losses,
+                                    detail=f"optimizer_step={optimizer_steps} "
+                                           f"grad_accum={pending}/{accumulation}")
                 if pending:
                     scale = accumulation / pending
-                    for parameter in student_backbone.parameters():
-                        if parameter.grad is not None:
+                    for parameter in student.parameters():
+                        if parameter.requires_grad and parameter.grad is not None:
                             parameter.grad.mul_(scale)
                     clip = float(recovery["clip_max_norm"])
                     if clip > 0:
@@ -1569,8 +2099,20 @@ def distill_stage1(config: Mapping[str, Any], files: StageFiles = STAGE1_FILES,
                 save_stage1_checkpoint(str(epoch_path), student, epoch_payload)
                 report(output, "stage1_recovery", epoch=epoch + 1, epochs=epochs,
                        optimizer_steps=optimizer_steps, checkpoint=str(epoch_path))
+                wb = get_active_wandb_logger()
+                if wb is not None and epoch_batches > 0:
+                    wb.log({
+                        "recovery_epoch/epoch": epoch + 1,
+                        "recovery_epoch/optimizer_steps": optimizer_steps,
+                        "recovery_epoch/mean_total_loss": epoch_loss_sums["total_loss"] / epoch_batches,
+                        "recovery_epoch/mean_detection_loss": epoch_loss_sums["detection_loss"] / epoch_batches,
+                        "recovery_epoch/mean_feature_loss": epoch_loss_sums["feature_loss"] / epoch_batches,
+                        "recovery_epoch/lr": float(optimizer.param_groups[0]["lr"]),
+                    })
     finally:
         hook.remove()
+        if teacher_hook is not None:
+            teacher_hook.remove()
     final_path = output / files.recovered
     save_stage1_checkpoint(str(final_path), student, epoch_payload)
     report(output, "completed_no_ap_evaluated", checkpoint=str(final_path),
@@ -1623,6 +2165,10 @@ def evaluate_after(config: Mapping[str, Any], files: StageFiles = STAGE1_FILES,
     }
     write_json(output / files.ap_after, record)
     write_final_report(config, record, files=files)
+    wb = get_active_wandb_logger()
+    if wb is not None:
+        wb.log_ap_record("after_recovery", record,
+                         epoch=int(payload.get("recovery_epochs_completed") or config["recovery"]["epochs"]))
     return record
 
 
@@ -1667,9 +2213,15 @@ def evaluate_epochs(config: Mapping[str, Any], files: StageFiles = STAGE1_FILES,
         }
         write_json(output / files.epoch_ap_pattern.format(k=epoch), record)
         rows.append({"epoch": epoch, "ap": epoch_ap, "ap_drop_pp": drop})
+        wb = get_active_wandb_logger()
+        if wb is not None:
+            wb.log_ap_record(f"epoch_{epoch}", record, epoch=epoch)
         del model
     summary = {"baseline_ap": baseline["metrics"]["AP"], "epochs": rows}
     write_json(output / files.ap_epochs_summary, summary)
+    wb = get_active_wandb_logger()
+    if wb is not None:
+        wb.update_summary({"eval/epochs_summary": summary})
     return summary
 
 
@@ -1740,7 +2292,7 @@ def run_all(config: Mapping[str, Any], config_path: Path) -> None:
     else:
         _validate_reusable_artifact(config, _dense_payload(dense_path), "stage1_dense_unrecovered.pth", device)
     if not (output / "stage1_dense_unrecovered.pth").is_file():
-        report(output, "stage1_complete_without_dense_checkpoint",
+        report(output, "completed_without_dense_checkpoint",
                stop_state=read_json(output / "stage1_training_summary.json").get("stop_state"))
         return
     before_path = output / "ap_before.json"
@@ -1769,6 +2321,7 @@ def run_all(config: Mapping[str, Any], config_path: Path) -> None:
         evaluate_after(config)
 
 
+@tracked_entrypoint("run_encoder_stage1", worker_commands=("__lut-worker",))
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", nargs="?", help="Action or, for JSON action mode, a config file path")
@@ -1776,9 +2329,11 @@ def main() -> None:
     parser.add_argument("--config", type=Path, help="Unified Stage 1 JSON config")
     parser.add_argument("--round-index", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--round-output", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--batch-size", type=int, help=argparse.SUPPRESS)
     cli = parser.parse_args()
     actions = {"profile-lut", "feasibility", "prune", "densify", "evaluate-before",
-               "distill", "evaluate-after", "evaluate-epochs", "run-all"}
+               "distill", "evaluate-after", "evaluate-epochs", "run-all",
+               "plan-budget", "compensate-ls"}
     is_worker = cli.command == "__lut-worker"
     if is_worker:
         config_path = cli.config
@@ -1788,7 +2343,7 @@ def main() -> None:
             parser.error("LUT worker requires round index and output path")
         config = read_json(config_path)
         _validate_config(config, "__lut-worker")
-        _profile_lut_worker(config, cli.round_index, cli.round_output)
+        _profile_lut_worker(config, cli.round_index, cli.round_output, cli.batch_size)
         return
 
     config_path = cli.config
@@ -1814,27 +2369,37 @@ def main() -> None:
                                              "evidence_note": "Code execution does not imply experiment acceptance"})
         report(output, "running", action=action)
     try:
-        if action == "profile-lut":
-            profile_lut(config, config_path)
-        elif action == "prune":
-            prune_stage1(config)
-        elif action == "densify":
-            _validate_config(config, "densify")
-            densify_stage1(config)
-        elif action == "evaluate-before":
-            evaluate_before(config)
-        elif action == "distill":
-            distill_stage1(config)
-        elif action == "evaluate-after":
-            evaluate_after(config)
-        elif action == "evaluate-epochs":
-            evaluate_epochs(config)
-        elif action == "feasibility":
-            feasibility(config)
-        else:
-            run_all(config, config_path)
+        with EncoderWandbLogger(config, stage="stage1", action=action):
+            if action == "profile-lut":
+                profile_lut(config, config_path)
+            elif action == "prune":
+                prune_stage1(config)
+            elif action == "densify":
+                _validate_config(config, "densify")
+                densify_stage1(config)
+            elif action == "evaluate-before":
+                evaluate_before(config)
+            elif action == "distill":
+                distill_stage1(config)
+            elif action == "evaluate-after":
+                evaluate_after(config)
+            elif action == "evaluate-epochs":
+                evaluate_epochs(config)
+            elif action == "feasibility":
+                feasibility(config)
+            elif action == "plan-budget":
+                plan_budget(config)
+            elif action == "compensate-ls":
+                compensate_stage1(config)
+            else:
+                run_all(config, config_path)
         if output is not None:
-            report(output, "completed", action=action)
+            status_path = output / "status.json"
+            status_state = read_json(status_path).get("state") if status_path.is_file() else None
+            if status_state == "completed_without_dense_checkpoint":
+                sys.exit(2)
+            if status_state != "completed_no_ap_evaluated":
+                report(output, "completed", action=action)
     except Exception as error:
         if output is not None:
             report(output, "failed", action=action, error=repr(error), traceback=traceback.format_exc())

@@ -6,7 +6,9 @@ import argparse
 import copy
 import json
 import sys
+import tempfile
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -17,12 +19,14 @@ import torch
 from rfdetr.models.backbone.encoder_iterative import (
     MLPWidthLatencyLUT,
     Stage1Budget,
+    Stage1PruningController,
     WindowScoreEMA,
 )
 from rfdetr.models.backbone.encoder_pruning import (
     load_stage1_checkpoint,
     validate_stage1_dense_structure,
 )
+from rfdetr.util.wandb_logger import EncoderWandbLogger, get_active_wandb_logger, validate_wandb_config
 from run_encoder_stage1 import (
     _compare_masked_and_dense,
     _dense_plan,
@@ -84,8 +88,94 @@ def check_state_primitives() -> dict[str, str]:
         raise AssertionError("Batched foreground weights must be per-image maps")
     if not (weights.max() > 1.0 and weights.min() >= 1.0):
         raise AssertionError("Foreground weight map must boost only box-covered cells")
+
+    class _ToyMLP(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fc1 = torch.nn.Linear(4, 4, bias=True)
+            self.fc2 = torch.nn.Linear(4, 4, bias=True)
+
+    class _ToyLayer(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.mlp = _ToyMLP()
+
+    class _ToyBackbone(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.encoder = torch.nn.Module()
+            self.encoder.layer = torch.nn.ModuleList([_ToyLayer()])
+
+    toy = _ToyBackbone()
+    toy_ema = WindowScoreEMA([4], decay=0.5, device="cpu")
+    toy_ema.accumulate([torch.tensor([1.0, 2.0, 10.0, 20.0])])
+    toy_ema.finish_window()
+    toy_budget = Stage1Budget(100, 0.50, 0.20, 10)
+    ctrl = Stage1PruningController(
+        toy, toy_ema, toy_budget, min_width=2, granularity=2, target_latency_ratio=0.75, max_rounds=4
+    )
+    groups = ctrl.legal_groups()
+    if len(groups) != 1 or groups[0]["channels"] != [0, 1]:
+        raise AssertionError("legal_groups must return only the lowest-score group per block")
+    try:
+        ctrl.apply_group_mask(5, [0, 1])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("apply_group_mask must reject out-of-range block index before consuming budget")
+    opt = torch.optim.AdamW(toy.parameters(), lr=1e-2)
+    x = torch.randn(2, 4)
+    loss = toy.encoder.layer[0].mlp.fc2(torch.relu(toy.encoder.layer[0].mlp.fc1(x))).sum()
+    loss.backward()
+    opt.step()
+    ctrl.apply_group_mask(0, [0, 1], opt)
+    mlp0 = toy.encoder.layer[0].mlp
+    if (mlp0.fc1.weight[:2].abs().max() > 0 or mlp0.fc1.bias[:2].abs().max() > 0
+            or mlp0.fc2.weight[:, :2].abs().max() > 0
+            or opt.state[mlp0.fc1.weight]["exp_avg"][:2].abs().max() > 0
+            or opt.state[mlp0.fc2.weight]["exp_avg_sq"][:, :2].abs().max() > 0):
+        raise AssertionError("apply_group_mask must zero fc1 rows, fc1 bias, fc2 cols, and AdamW states")
+    if ctrl.stop_state(0.90, 1, 10) != "TARGET_UNREACHABLE_MIN_WIDTH":
+        raise AssertionError("stop_state must report TARGET_UNREACHABLE_MIN_WIDTH when at min_width")
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        wb_cfg = {
+            "output_dir": tmp_dir,
+            "model": {"family": "rfdetr_medium"},
+            "logging": {
+                "wandb": {
+                    "enabled": True,
+                    "mode": "auto",
+                    "project": "PMDETR-Encoder",
+                    "tags": ["unit_test"],
+                    "log_every_n_steps": 2,
+                }
+            },
+        }
+        validate_wandb_config(wb_cfg)
+        fake_run = MagicMock()
+        fake_run.dir = str(Path(tmp_dir) / "wandb" / "offline-run-test" / "files")
+        fake_run.id = "test1234"
+        fake_run.url = None
+        fake_run.summary = {}
+        fake_wandb = MagicMock()
+        fake_wandb.init.return_value = fake_run
+        with patch("rfdetr.util.wandb_logger.wandb", fake_wandb), \
+             patch("rfdetr.util.wandb_logger._has_wandb_credentials", return_value=False):
+            with EncoderWandbLogger(wb_cfg, stage="stage1", action="prune") as wb:
+                if get_active_wandb_logger() is not wb or wb.active_mode != "offline":
+                    raise AssertionError("Auto mode without credentials must fall back to offline")
+                wb.log({"prune/optimizer_step": 1, "prune/total_loss": 5.0})
+                wb.log_widths("prune_round/mlp_width", [1536, 1520], {"prune_round/round": 1})
+                wb.update_summary({"stop_state": "TARGET_REACHED"})
+        if get_active_wandb_logger() is not None:
+            raise AssertionError("Active W&B logger must reset on exit")
+        if not (Path(tmp_dir) / "wandb_run.json").is_file() or fake_run.summary.get("stop_state") != "TARGET_REACHED":
+            raise AssertionError("W&B logger must write wandb_run.json and update run.summary")
+
     return {"window_ema": "PASS", "reserved_budget": "PASS", "exact_lut_lookup": "PASS",
-            "foreground_feature_loss": "PASS"}
+            "foreground_feature_loss": "PASS", "controller_mask_and_stop": "PASS",
+            "wandb_logger": "PASS"}
 
 
 def main() -> None:
@@ -94,7 +184,8 @@ def main() -> None:
     cli = parser.parse_args()
     config = read_json(cli.config)
     actions = {"profile-lut", "prune", "densify", "evaluate-before", "distill",
-               "evaluate-after", "feasibility", "evaluate-epochs", "run-all"}
+               "evaluate-after", "feasibility", "evaluate-epochs", "run-all",
+               "plan-budget", "compensate-ls"}
     action = _normalize_action(str(config.get("action", "")))
     if action not in actions:
         raise ValueError(f"Unknown Stage 1 action: {action!r}")
@@ -108,7 +199,9 @@ def main() -> None:
     checkpoint = config.get("model_checkpoint")
     model_result = "DEFERRED_MODEL_CHECKPOINT_NULL"
     dense_result = "DEFERRED_DENSE_CHECKPOINT_MISSING"
-    if checkpoint is not None:
+    if checkpoint is not None and not Path(str(checkpoint)).is_file():
+        model_result = "DEFERRED_MODEL_CHECKPOINT_NOT_ON_THIS_HOST"
+    elif checkpoint is not None:
         device = torch.device(config["runtime"]["device"])
         model, backbone, _args, _incompatible = _load_source(config, device)
         with torch.no_grad():
@@ -130,7 +223,7 @@ def main() -> None:
             if masked_path.is_file():
                 masked_payload = _masked_payload(masked_path)
                 model.load_state_dict(masked_payload["full_detector_state_dict"], strict=True)
-                _compare_masked_and_dense(model, dense, config, device)
+                _compare_masked_and_dense(model, dense, plan, config, device)
                 dense_result = "PASS_STRICT_RELOAD_AND_MASKED_DENSE_EQUIVALENCE"
             else:
                 dense_result = "PASS_STRICT_RELOAD_AND_STRUCTURE"

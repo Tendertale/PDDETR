@@ -52,7 +52,8 @@ from rfdetr.util.get_param_dicts import get_param_dict
 from rfdetr.util.logger import get_logger
 from rfdetr.util.misc import get_rank, get_world_size, is_main_process, save_on_master
 from rfdetr.util.utils import BestMetricHolder, ModelEma, clean_state_dict
-from rfdetr.utilities.decorators import _DeprecatedDict
+from rfdetr.util.decorators import _DeprecatedDict
+from rfdetr.util.experiment_tracking import tracking_run
 
 if str(os.environ.get("USE_FILE_SYSTEM_SHARING", "False")).lower() in ["true", "1"]:
     import torch.multiprocessing
@@ -171,6 +172,15 @@ class Model:
         logger.info("Early stopping requested, will complete current epoch and stop")
 
     def train(self, callbacks: DefaultDict[str, List[Callable]], **kwargs):
+        output_dir = kwargs.get("output_dir") or "run"
+        with tracking_run(
+            f"rfdetr.train:{Path(str(output_dir)).name}",
+            params=kwargs,
+            tags={"pmdetr.entrypoint": "rfdetr.Model.train"},
+        ):
+            return self._train_impl(callbacks, **kwargs)
+
+    def _train_impl(self, callbacks: DefaultDict[str, List[Callable]], **kwargs):
         currently_supported_callbacks = ["on_fit_epoch_end", "on_train_batch_start", "on_train_end"]
         for key in callbacks.keys():
             if key not in currently_supported_callbacks:

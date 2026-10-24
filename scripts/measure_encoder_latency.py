@@ -124,9 +124,16 @@ def _latency_worker(config: Mapping[str, Any], round_index: int, output_path: Pa
                         dtype=torch.float32).to(device)
                     callable_ = (lambda: backbone(images)) if scope == "encoder_forward" \
                         else (lambda: model(images))
-                    samples = _time_callable(device, callable_, int(latency["warmup"]),
-                                             int(latency["measurements"]))
                     cell = f"{scope}:b{batch_size}"
+                    print(f"[latency] round {round_index + 1} {label} {cell}", flush=True)
+                    try:
+                        samples = _time_callable(device, callable_, int(latency["warmup"]),
+                                                 int(latency["measurements"]))
+                    except torch.cuda.OutOfMemoryError:
+                        print(f"[latency] OOM: {label} {cell} skipped", flush=True)
+                        del images
+                        torch.cuda.empty_cache()
+                        continue
                     slot = measurements[label]["scopes"].setdefault(
                         cell, {"per_image_ms": [], "batch_ms": []})
                     slot["per_image_ms"].extend(s / batch_size for s in samples)
@@ -136,6 +143,9 @@ def _latency_worker(config: Mapping[str, Any], round_index: int, output_path: Pa
         for order in (list(range(len(models))), list(reversed(range(len(models))))):
             for index in order:
                 label, _kind, model, _bb, postprocess = models[index]
+                if latency.get("skip_end_to_end"):
+                    continue
+                print(f"[latency] round {round_index + 1} {label} end_to_end:b{batch_size}", flush=True)
                 per_image = []
                 batch_ms = []
                 for w in range(int(latency["warmup"])):
@@ -198,8 +208,20 @@ def _aggregate(round_paths: list[Path]) -> dict[str, Any]:
     for (label, cell), slot in sorted(cells.items()):
         summary.setdefault(label, {})[cell] = {"rounds": slot["rounds"],
                                                "across_rounds": _stats(slot["all"])}
+    ratios: dict[str, Any] = {}
+    reference = summary.get("source")
+    if reference is not None:
+        for label in labels:
+            if label == "source":
+                continue
+            for cell, stats in summary[label].items():
+                if cell in reference:
+                    base = reference[cell]["across_rounds"]
+                    ratios.setdefault(label, {})[cell] = {
+                        "mean_ratio": stats["across_rounds"]["mean_ms"] / base["mean_ms"],
+                        "p50_ratio": stats["across_rounds"]["p50_ms"] / base["p50_ms"]}
     return {"labels": labels, "device_name": payloads[0]["device_name"],
-            "summary": summary}
+            "summary": summary, "ratios_vs_source": ratios}
 
 
 def _markdown(report: Mapping[str, Any]) -> str:

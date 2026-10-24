@@ -31,6 +31,8 @@ from rfdetr.datasets.coco import compute_multi_scale_scales
 from rfdetr.datasets.coco_eval import CocoEvaluator
 from rfdetr.util.logger import get_logger
 from rfdetr.util.misc import get_world_size
+from rfdetr.util.experiment_tracking import log_metrics
+from rfdetr.util.training_progress import TrainingProgress
 
 try:
     from torch.amp import GradScaler, autocast
@@ -90,7 +92,6 @@ def train_one_epoch(
     metric_logger = utils.MetricLogger(delimiter="  ")
     metric_logger.add_meter("lr", utils.SmoothedValue(window_size=1, fmt="{value:.6f}"))
     metric_logger.add_meter("class_error", utils.SmoothedValue(window_size=1, fmt="{value:.2f}"))
-    print_freq = args.print_freq if args is not None else 10
     start_steps = epoch * num_training_steps_per_epoch
 
     # Add gradient scaler for AMP
@@ -121,6 +122,8 @@ def train_one_epoch(
     header = f"Epoch: [{epoch + 1}/{args.epochs}]"
     use_progress_bar = bool(getattr(args, "progress_bar", False))
     if use_progress_bar:
+        if utils.is_main_process():
+            logger.info(f"Starting {header} ({len(data_loader)} batches)")
         progress_iter = tqdm(
             enumerate(data_loader),
             total=len(data_loader),
@@ -128,8 +131,13 @@ def train_one_epoch(
             colour="green",
             disable=not utils.is_main_process(),
         )
+        training_progress = None
     else:
-        progress_iter = enumerate(metric_logger.log_every(data_loader, print_freq, header))
+        training_progress = None
+        if utils.is_main_process():
+            training_progress = TrainingProgress("train")
+            training_progress.start_epoch(epoch + 1, args.epochs, len(data_loader))
+        progress_iter = enumerate(data_loader)
 
     for data_iter_step, (samples, targets) in progress_iter:
         it = start_steps + data_iter_step
@@ -211,18 +219,43 @@ def train_one_epoch(
         metric_logger.update(class_error=loss_dict_reduced["class_error"])
         metric_logger.update(lr=optimizer.param_groups[0]["lr"])
 
-        if use_progress_bar:
+        if training_progress is not None:
+            training_progress.update(data_iter_step + 1, {"loss": loss_value})
+        elif use_progress_bar:
             log_dict = {k: meter.global_avg for k, meter in metric_logger.meters.items()}
             progress_iter.set_postfix(
                 {
                     "lr": f"{log_dict['lr']:.6f}",
                     "class_loss": f"{log_dict['class_error']:.2f}",
                     "box_loss": f"{log_dict['loss_bbox']:.2f}",
-                    "loss": f"{log_dict['loss']:.2f}",
+                    "loss": f"{loss_value:.4f}",
+                    "avg_loss": f"{log_dict['loss']:.4f}",
                 }
             )
+            if utils.is_main_process():
+                progress = progress_iter.format_dict
+                elapsed = float(progress.get("elapsed") or 0.0)
+                eta_seconds = progress.get("remaining")
+                if eta_seconds is None:
+                    eta_seconds = (elapsed / (data_iter_step + 1)
+                                   * max(len(data_loader) - data_iter_step - 1, 0))
+                log_metrics({
+                    "progress.train.epoch": epoch + 1,
+                    "progress.train.batch": data_iter_step + 1,
+                    "progress.train.fraction": (data_iter_step + 1) / max(len(data_loader), 1),
+                    "progress.train.eta_seconds": max(float(eta_seconds), 0.0),
+                    "loss.train.current.loss": loss_value,
+                    "loss.train.running_mean.loss": metric_logger.meters["loss"].global_avg,
+                }, step=it + 1)
+    if training_progress is not None:
+        training_progress.finish_epoch()
     # gather the stats from all processes
     metric_logger.synchronize_between_processes()
+    if use_progress_bar and utils.is_main_process():
+        log_metrics({
+            "progress.train.epoch_complete": epoch + 1,
+            "loss.train.epoch_mean.loss": metric_logger.meters["loss"].global_avg,
+        }, step=start_steps + len(data_loader))
     logger.info(f"Epoch {epoch + 1} stats: {metric_logger}")
     return {k: meter.global_avg for k, meter in metric_logger.meters.items()}
 

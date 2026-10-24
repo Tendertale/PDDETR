@@ -1,0 +1,73 @@
+{
+  "_comment": "Local CPU smoke config for P0 pipeline verification. Fill model_checkpoint (rf-detr-medium.pth) and coco_root (COCO 2017 with val2017/train2017 + annotations) with local paths before running. Then run: prepare-ids, make-identity-dense, measure-outputs.",
+  "action": "measure-outputs",
+  "model_checkpoint": null,
+  "coco_root": null,
+  "output_dir": "outputs/diag_smoke_local",
+  "seed": 20261019,
+  "model": {
+    "resolution": 576
+  },
+  "runtime": {
+    "device": "cpu",
+    "precision": "FP32",
+    "allow_tf32": false,
+    "cudnn_benchmark": false
+  },
+  "ids": {
+    "val": {
+      "count": 4,
+      "seed": 20261018,
+      "path": "outputs/diag_smoke_local/ids/val4_seed20261018.json"
+    },
+    "train_calib": {
+      "count": 8,
+      "seed": 20261019,
+      "path": "outputs/diag_smoke_local/ids/train8_seed20261019.json"
+    },
+    "train_holdout": {
+      "count": 4,
+      "seed": 20261020,
+      "path": "outputs/diag_smoke_local/ids/train4_holdout.json"
+    }
+  },
+  "models": [
+    {
+      "id": "orig",
+      "kind": "source"
+    },
+    {
+      "id": "identity",
+      "kind": "stage1",
+      "path": "outputs/diag_smoke_local/D6_A1_identity/stage1_dense_unrecovered.pth"
+    }
+  ],
+  "profile": {
+    "warmup": 2,
+    "profiled_iters": 2,
+    "graph_iters": 0,
+    "cpu": true
+  },
+  "outputs": {
+    "batch_size": 4,
+    "blocks": true,
+    "fg_bg": true
+  },
+  "swap": {
+    "primary": "identity",
+    "secondary": null,
+    "directions": ["forward", "reverse"],
+    "single_block_reverse": false
+  },
+  "controls": {
+    "widths_from": null,
+    "methods": ["given", "random"],
+    "random_seeds": [20261019]
+  },
+  "compensation": {
+    "targets": ["C0"],
+    "modes": ["bias"],
+    "lam_rel_grid": [0.0001, 0.001, 0.01],
+    "batch_size": 4
+  }
+}

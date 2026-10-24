@@ -5,6 +5,8 @@ from collections.abc import Mapping
 from datetime import timedelta
 import time
 
+from rfdetr.util.experiment_tracking import log_metrics
+
 
 class TrainingProgress:
     def __init__(self, label: str, *, every: int = 10, seconds: float = 10.0):
@@ -35,11 +37,25 @@ class TrainingProgress:
         fraction = batch / self.batches if self.batches else 0.0
         filled = min(20, int(20 * fraction))
         bar = "#" * filled + "-" * (20 - filled)
-        eta = str(timedelta(seconds=int(elapsed / batch * (self.batches - batch)))) if batch else "--:--:--"
+        eta_seconds = elapsed / batch * (self.batches - batch) if batch else 0.0
+        eta = str(timedelta(seconds=int(eta_seconds))) if batch else "--:--:--"
         losses = " ".join(f"{name}={value:.4f}" for name, value in self.latest.items()) or "loss=--"
         print(f"[{self.label}] epoch={self.epoch}/{self.epochs} batch={batch}/{self.batches} "
               f"[{bar}] {fraction:.1%} ETA_epoch={eta} elapsed={timedelta(seconds=int(elapsed))} "
               f"{losses} {detail}".rstrip(), flush=True)
+        prefix = f"progress.{self.label}"
+        metrics = {
+            f"{prefix}.epoch": self.epoch,
+            f"{prefix}.batch": batch,
+            f"{prefix}.fraction": fraction,
+            f"{prefix}.eta_seconds": eta_seconds,
+        }
+        metrics.update({f"loss.{self.label}.current.{name}": value
+                        for name, value in self.latest.items()})
+        if self.count:
+            metrics.update({f"loss.{self.label}.running_mean.{name}": value / self.count
+                            for name, value in self.sums.items()})
+        log_metrics(metrics, step=(self.epoch - 1) * self.batches + batch)
         self.last_print = now
 
     def finish_epoch(self, *, detail: str = "") -> None:
@@ -47,3 +63,7 @@ class TrainingProgress:
         averages = " ".join(f"batch_mean_{name}={value / self.count:.4f}" for name, value in self.sums.items()) if self.count else "loss=-- (no batches)"
         print(f"[{self.label}] epoch={self.epoch}/{self.epochs} summary batches={self.count}/{self.batches} "
               f"{averages} {detail}".rstrip(), flush=True)
+        metrics = {f"loss.{self.label}.epoch_mean.{name}": value / self.count
+                   for name, value in self.sums.items()} if self.count else {}
+        if metrics:
+            log_metrics(metrics, step=(self.epoch - 1) * self.batches + self.count)

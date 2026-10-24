@@ -1,0 +1,95 @@
+{
+  "action": "measure-outputs",
+  "model_checkpoint": "/home/ardeon/datasets/weights/rf-detr-medium.pth",
+  "coco_root": "/home/ardeon/datasets/coco2017",
+  "output_dir": "/home/ardeon/ComputerVision/PMDETR_agent_runs/diag_20261019",
+  "seed": 20261019,
+  "model": {
+    "resolution": 576
+  },
+  "runtime": {
+    "device": "cuda:0",
+    "precision": "FP32",
+    "allow_tf32": false,
+    "cudnn_benchmark": false
+  },
+  "ids": {
+    "val": {
+      "count": 480,
+      "seed": 20261018,
+      "path": "/home/ardeon/ComputerVision/PMDETR_agent_runs/diag_20261019/ids/val480_seed20261018.json"
+    },
+    "train_calib": {
+      "count": 512,
+      "seed": 20261019,
+      "path": "/home/ardeon/ComputerVision/PMDETR_agent_runs/diag_20261019/ids/train512_seed20261019.json"
+    },
+    "train_holdout": {
+      "count": 64,
+      "seed": 20261020,
+      "path": "/home/ardeon/ComputerVision/PMDETR_agent_runs/diag_20261019/ids/train64_holdout.json"
+    }
+  },
+  "models": [
+    {
+      "id": "orig",
+      "kind": "source"
+    },
+    {
+      "id": "v1_dense",
+      "kind": "stage1",
+      "path": "/home/ardeon/ComputerVision/PMDETR_agent_runs/stage1_mlp_distill10_20261014/results_retry2/stage1_dense_unrecovered.pth"
+    },
+    {
+      "id": "v1_ep10",
+      "kind": "stage1",
+      "path": "/home/ardeon/ComputerVision/PMDETR_agent_runs/stage1_mlp_distill10_20261014/results_retry2/stage1_recovered_epoch_10.pth",
+      "require_recovery_epochs": 10
+    },
+    {
+      "id": "v2_dense",
+      "kind": "stage1",
+      "path": "/home/ardeon/ComputerVision/PMDETR_agent_runs/stage1_mlp_v2_trainmode_20261014/stage1_dense_unrecovered.pth"
+    },
+    {
+      "id": "v2_ep10",
+      "kind": "stage1",
+      "path": "/home/ardeon/ComputerVision/PMDETR_agent_runs/stage1_mlp_v2_trainmode_20261014/stage1_recovered_epoch_10.pth",
+      "require_recovery_epochs": 10
+    },
+    {
+      "id": "v2_ep20",
+      "kind": "stage1",
+      "path": "/home/ardeon/ComputerVision/PMDETR_agent_runs/stage1_mlp_v2_trainmode_20261014/stage1_recovered_epoch_20.pth",
+      "require_recovery_epochs": 20
+    }
+  ],
+  "profile": {
+    "warmup": 50,
+    "profiled_iters": 100,
+    "graph_iters": 500,
+    "cpu": false
+  },
+  "outputs": {
+    "batch_size": 16,
+    "blocks": true,
+    "fg_bg": true
+  },
+  "swap": {
+    "primary": "v1_ep10",
+    "secondary": "v2_ep10",
+    "directions": ["forward", "reverse"],
+    "single_block_reverse": false
+  },
+  "controls": {
+    "widths_from": "/home/ardeon/ComputerVision/PMDETR_agent_runs/stage1_mlp_v2_trainmode_20261014/stage1_dense_summary.json",
+    "methods": ["given", "random", "magnitude", "wanda"],
+    "random_seeds": [20261019]
+  },
+  "compensation": {
+    "targets": ["C0"],
+    "modes": ["bias", "ridge_local", "ridge_teacher"],
+    "lam_rel_grid": [0.0001, 0.001, 0.01],
+    "batch_size": 16
+  }
+}
