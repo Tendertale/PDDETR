@@ -1,7 +1,10 @@
 claude.md
 agents.md
 .codex/
+GAI .tools/
+.tmp_rpi5_wheels/
 .agents/
+.uv-cache/
 .analysis/
 .devin/
 .dsh-probe/
@@ -21,6 +24,7 @@ agents.md
 .venv/
 pytest-of-ArdeonWork/
 figures/
+标定数据/
 标定数据/
 实验结果/
 outputs/
@@ -46,3 +50,5 @@ Outputs/
 # Keep the repository-wide project constraints under version control.
 !/AGENTS.md
 .analysis/june_latency_inventory.json
+artifacts/**
+Spec/Archive/

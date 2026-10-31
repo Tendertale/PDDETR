@@ -118,8 +118,8 @@
   "recovery": {
     "enabled": true,
     "epochs": 10,
-    "batch_size": 16,
-    "grad_accum_steps": 1,
+    "batch_size": 8,
+    "grad_accum_steps": 3,
     "trainable_scope": "encoder_decoder",
     "lr_decoder": 1e-05,
     "student_mode": "train",
