@@ -1648,8 +1648,20 @@ def _validate_reusable_artifact(config: Mapping[str, Any], payload: Mapping[str,
             raise ValueError(
                 f"{label} was produced with different training, data, or pruning settings; "
                 "delete the artifact or use a new output_dir")
-    for key in ("baseline_latency_mean_ms", "baseline_latency_p50_ms", "target_latency_ratio"):
-        expected = _value(config, f"budget.{key}")
+    if _is_v2(config):
+        plan = read_json(config["pipeline_budget_path"])
+        if not math.isclose(float(plan["target_latency_ratio"]),
+                            float(config["budget"]["target_latency_ratio"]), rel_tol=0.0, abs_tol=1e-12):
+            raise ValueError("Pipeline budget plan target differs from the run configuration")
+        quota = {int(b): float(r) for b, r in plan["stage1_quota"]["latency_ratio_b"].items()}
+        baseline = float(plan["t0_ms_b"][str(max(quota))])
+        expected_budget = {"baseline_latency_mean_ms": baseline,
+                           "baseline_latency_p50_ms": baseline,
+                           "target_latency_ratio": min(1.0, max(quota.values()))}
+    else:
+        expected_budget = {key: _value(config, f"budget.{key}") for key in (
+            "baseline_latency_mean_ms", "baseline_latency_p50_ms", "target_latency_ratio")}
+    for key, expected in expected_budget.items():
         recorded = payload.get(key)
         if expected is None or recorded is None:
             continue

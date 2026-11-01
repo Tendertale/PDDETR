@@ -1,7 +1,8 @@
 claude.md
 agents.md
 .codex/
-GAI .tools/
+.remote_patch/
+.analysis/**
 .tmp_rpi5_wheels/
 .agents/
 .uv-cache/
@@ -46,9 +47,7 @@ VibeRDP.zip
 scripts/schedule_train.sh
 AGENTS.md
 Outputs/
-.remote_patch/
-# Keep the repository-wide project constraints under version control.
-!/AGENTS.md
-.analysis/june_latency_inventory.json
+
 artifacts/**
 Spec/Archive/
+标定数据/Medium质量标定.csv

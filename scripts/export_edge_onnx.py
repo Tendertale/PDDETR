@@ -1,0 +1,250 @@
+"""Export a deployment ONNX model for ORT-CPU edge inference (Raspberry Pi 5).
+
+Pipeline per model: build detector -> eager reference outputs on fixed val2017
+images -> bake position encoding + fold input normalization -> export static
+uint8-NHWC ONNX (opset 17) -> onnx.checker/shape-inference -> ORT CPU
+consistency check against the eager references (match-rate gate >= 0.99).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import random
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "deploy" / "rpi5"))
+
+import numpy as np
+import torch
+
+import edge_runtime
+from rfdetr.deploy.edge_export import (
+    OPSET_VERSION,
+    bake_position_encoding,
+    build_edge_model,
+    encoder_parameter_count,
+    export_edge_onnx,
+    fold_normalization_into_patch_conv,
+    preprocess_reference,
+    sha256_file,
+    write_json,
+)
+
+FIXED_SEED = 20261028
+MATCH_GATE = 0.99
+SCORE_THRESHOLD = 0.3
+IOU_THRESHOLD = 0.99
+
+
+def select_val_images(coco_root: Path, count: int, seed: int) -> list[dict]:
+    ann = json.loads((coco_root / "annotations" / "instances_val2017.json").read_text())
+    images = {int(entry["id"]): entry["file_name"] for entry in ann["images"]}
+    ids = sorted(images)
+    picked = random.Random(seed).sample(ids, min(count, len(ids)))
+    return [{"image_id": i, "path": coco_root / "val2017" / images[i]} for i in picked]
+
+
+def box_iou_xyxy(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """IoU of one box a[4] against b[N,4] (xyxy)."""
+    ix1 = np.maximum(a[0], b[:, 0])
+    iy1 = np.maximum(a[1], b[:, 1])
+    ix2 = np.minimum(a[2], b[:, 2])
+    iy2 = np.minimum(a[3], b[:, 3])
+    iw = np.clip(ix2 - ix1, 0, None)
+    ih = np.clip(iy2 - iy1, 0, None)
+    inter = iw * ih
+    area_a = max(a[2] - a[0], 0) * max(a[3] - a[1], 0)
+    area_b = np.clip(b[:, 2] - b[:, 0], 0, None) * np.clip(b[:, 3] - b[:, 1], 0, None)
+    union = area_a + area_b - inter
+    return np.where(union > 0, inter / np.maximum(union, 1e-12), 0.0)
+
+
+def top_dets(boxes: np.ndarray, logits: np.ndarray, k: int):
+    """Top-k flattened query-class detections as (labels, xyxy boxes, scores)."""
+    prob = 1.0 / (1.0 + np.exp(-logits[0].astype(np.float64)))
+    flat = prob.reshape(-1).astype(np.float32)
+    k = min(k, flat.shape[0])
+    part = np.argpartition(-flat, k - 1)[:k]
+    order = np.argsort(-flat[part])
+    top = part[order]
+    scores = flat[top]
+    num_classes = logits.shape[-1]
+    query_idx = top // num_classes
+    labels = top % num_classes
+    cx, cy, w, h = boxes[0, query_idx].T
+    xyxy = np.stack([cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2], axis=-1)
+    return labels, xyxy, scores
+
+
+def consistency_report(ref_boxes, ref_logits, ort_boxes, ort_logits) -> dict:
+    diffs = {
+        "boxes_max_abs_diff": float(np.abs(ref_boxes - ort_boxes).max()),
+        "boxes_mean_abs_diff": float(np.abs(ref_boxes - ort_boxes).mean()),
+        "logits_max_abs_diff": float(np.abs(ref_logits - ort_logits).max()),
+        "logits_mean_abs_diff": float(np.abs(ref_logits - ort_logits).mean()),
+    }
+    per_image = []
+    total_matched = total_checked = 0
+    for i in range(ref_boxes.shape[0]):
+        ref_labels, ref_xyxy, ref_scores = top_dets(ref_boxes[i:i + 1], ref_logits[i:i + 1], 100)
+        ort_labels, ort_xyxy, _ = top_dets(ort_boxes[i:i + 1], ort_logits[i:i + 1], 100)
+        keep = ref_scores > SCORE_THRESHOLD
+        checked = int(keep.sum())
+        matched = 0
+        for label, box in zip(ref_labels[keep], ref_xyxy[keep]):
+            same = ort_labels == label
+            if same.any() and box_iou_xyxy(box, ort_xyxy[same]).max() > IOU_THRESHOLD:
+                matched += 1
+        per_image.append({
+            "checked": checked,
+            "matched": matched,
+            "match_rate": (matched / checked) if checked else 1.0,
+        })
+        total_matched += matched
+        total_checked += checked
+    overall = (total_matched / total_checked) if total_checked else 1.0
+    return {
+        **diffs,
+        "per_image": per_image,
+        "match_rate_overall": overall,
+        "match_rate_min_image": min(r["match_rate"] for r in per_image),
+        "gate": MATCH_GATE,
+        "passed": overall >= MATCH_GATE,
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--kind", required=True, choices=["source", "nano", "stage1", "stage2"])
+    parser.add_argument("--checkpoint", type=Path, required=True)
+    parser.add_argument("--base-checkpoint", type=Path, default=None,
+                        help="Medium base weights; required for stage1/stage2")
+    parser.add_argument("--resolution", type=int, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--coco-root", type=Path, required=True)
+    parser.add_argument("--refs", type=int, default=16)
+    parser.add_argument("--seed", type=int, default=FIXED_SEED)
+    parser.add_argument("--ort-threads", type=int, default=8)
+    parser.add_argument("--stage2-config", type=Path, default=None)
+    parser.add_argument("--git-sha", type=str, default=None,
+                        help="override get_sha() when the workspace is not a git repo")
+    args = parser.parse_args()
+
+    device = torch.device("cpu")
+    torch.manual_seed(args.seed)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+
+    t0 = time.time()
+    print(f"[export] building kind={args.kind} res={args.resolution}", flush=True)
+    model, margs, payload = build_edge_model(
+        args.kind, args.checkpoint, device, args.base_checkpoint)
+
+    out_dir = args.out
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # ---- eager references on the unmodified model (export semantics) ----
+    model.export()  # rebind forward -> forward_export; no weight changes
+    images_meta = select_val_images(args.coco_root, args.refs, args.seed)
+    ref_inputs, ref_boxes, ref_logits, image_ids = [], [], [], []
+    with torch.no_grad():
+        for entry in images_meta:
+            u8, _orig_hw = edge_runtime.preprocess(entry["path"], args.resolution)
+            tensor = preprocess_reference(u8, device)
+            boxes, logits = model(tensor)
+            ref_inputs.append(u8[0])
+            ref_boxes.append(boxes.cpu().numpy()[0])
+            ref_logits.append(logits.cpu().numpy()[0])
+            image_ids.append(entry["image_id"])
+            print(f"[export] ref {len(image_ids)}/{len(images_meta)} "
+                  f"image_id={entry['image_id']}", flush=True)
+    ref_inputs = np.stack(ref_inputs)
+    ref_boxes = np.stack(ref_boxes)
+    ref_logits = np.stack(ref_logits)
+    np.savez_compressed(
+        out_dir / "refs.npz",
+        image_ids=np.asarray(image_ids, dtype=np.int64),
+        inputs=ref_inputs,
+        ref_boxes=ref_boxes,
+        ref_logits=ref_logits,
+    )
+
+    # ---- graph-level optimizations on the export copy ----
+    bake_info = bake_position_encoding(model, args.resolution)
+    fold_info = fold_normalization_into_patch_conv(model)
+
+    onnx_path = export_edge_onnx(model, args.resolution, out_dir / "model.onnx", device)
+    print(f"[export] wrote {onnx_path} ({time.time() - t0:.1f}s)", flush=True)
+
+    # ---- ORT CPU consistency vs eager references ----
+    session = edge_runtime.make_session(onnx_path, threads=args.ort_threads)
+    ort_boxes, ort_logits = [], []
+    for i in range(ref_inputs.shape[0]):
+        boxes, logits = edge_runtime.run_ortvalue(session, ref_inputs[i:i + 1])
+        ort_boxes.append(boxes[0])
+        ort_logits.append(logits[0])
+    ort_boxes = np.stack(ort_boxes)
+    ort_logits = np.stack(ort_logits)
+    report = consistency_report(ref_boxes, ref_logits, ort_boxes, ort_logits)
+    report["image_ids"] = image_ids
+    write_json(out_dir / "consistency.json", report)
+    print(f"[export] consistency match_rate={report['match_rate_overall']:.4f} "
+          f"min_image={report['match_rate_min_image']:.4f} "
+          f"boxes_maxdiff={report['boxes_max_abs_diff']:.3e} "
+          f"logits_maxdiff={report['logits_max_abs_diff']:.3e} "
+          f"passed={report['passed']}", flush=True)
+
+    num_queries = int(ref_logits.shape[1])
+    num_classes = int(ref_logits.shape[2])
+    meta = {
+        "kind": args.kind,
+        "resolution": int(args.resolution),
+        "num_queries": num_queries,
+        "num_classes": num_classes,
+        "num_select": int(getattr(margs, "num_select", num_queries)),
+        "opset": OPSET_VERSION,
+        "input": {"name": "images", "dtype": "uint8", "layout": "NHWC",
+                  "shape": [1, int(args.resolution), int(args.resolution), 3],
+                  "order": "RGB", "range": [0, 255]},
+        "outputs": {
+            "boxes": {"dtype": "float32", "shape": [1, num_queries, 4],
+                      "format": "cxcywh normalized"},
+            "logits": {"dtype": "float32", "shape": [1, num_queries, num_classes],
+                       "format": "raw logits (pre-sigmoid)"},
+        },
+        "checkpoint": {"path": str(args.checkpoint), "sha256": sha256_file(args.checkpoint)},
+        "base_checkpoint": (
+            {"path": str(args.base_checkpoint), "sha256": sha256_file(args.base_checkpoint)}
+            if args.base_checkpoint else None),
+        "git_sha": args.git_sha or _git_sha(),
+        "encoder_params": encoder_parameter_count(model),
+        "pos_encoding_bake": bake_info,
+        "normalization_fold": fold_info,
+        "onnx_file_size": onnx_path.stat().st_size,
+        "export_seconds": round(time.time() - t0, 2),
+    }
+    if args.kind == "stage2" and args.stage2_config:
+        meta["stage2_run_config"] = str(args.stage2_config)
+    write_json(out_dir / "model_meta.json", meta)
+
+    if not report["passed"]:
+        print(f"[export] GATE FAILED for {out_dir}", flush=True)
+        sys.exit(2)
+
+
+def _git_sha() -> str:
+    try:
+        from rfdetr.util.misc import get_sha
+
+        return get_sha()
+    except Exception:
+        return "unknown"
+
+
+if __name__ == "__main__":
+    main()

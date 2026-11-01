@@ -47,6 +47,9 @@ class MultiBatchLUT:
                 if int(lut.context.get("batch_size", -1)) != batch:
                     raise ValueError(f"LUT for batch {batch} records batch_size={lut.context.get('batch_size')}")
                 shared = _shared_context(lut.context)
+                # The attention profiler runs eagerly but older LUTs omitted this field.
+                if isinstance(lut, AttentionWidthLatencyLUT) and "execution" not in shared:
+                    shared["execution"] = "eager"
                 if reference is None:
                     reference = shared
                 elif shared != reference:
