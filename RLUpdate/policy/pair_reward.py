@@ -30,17 +30,21 @@ def compute_pair_reward(
     quality_temperature: float,
     image_quality_tolerance: float,
     quality_penalty_coef: float,
+    routing_overhead_ms: float = 0.0,
 ) -> PairReward:
     """为一个已执行 Pair 计算奖励，不在 PPO 中测量墙钟时间。
 
     墙钟时间会受数据加载、GPU 争用和日志影响；奖励只使用离线标定的 Pair 延迟，
-    才能与目标设备的测量协议保持同一口径。
+    才能与目标设备的测量协议保持同一口径。``routing_overhead_ms`` 把 Router/CCM
+    自身的一次前向开销计入选中 Pair 的有效延迟；参考 Pair 不经过路由，不加该项。
     """
 
     if quality_temperature <= 0.0:
         raise ValueError("quality_temperature must be positive")
     if image_quality_tolerance < 0.0 or quality_penalty_coef < 0.0:
         raise ValueError("quality tolerance and penalty coefficient must be nonnegative")
+    if not math.isfinite(routing_overhead_ms) or routing_overhead_ms < 0.0:
+        raise ValueError("routing_overhead_ms must be finite and nonnegative")
     latency_values = (
         selected_latency_ms,
         reference_latency_ms,
@@ -56,7 +60,8 @@ def compute_pair_reward(
     task_delta = (selected_loss - reference_loss).clamp_min(0.0)
     quality_score = torch.exp(-task_delta / float(quality_temperature))
     latency_range = max(reference_latency_ms - fastest_latency_ms, 1e-12)
-    latency_score_value = max(reference_latency_ms - selected_latency_ms, 0.0) / latency_range
+    effective_selected_latency_ms = selected_latency_ms + routing_overhead_ms
+    latency_score_value = max(reference_latency_ms - effective_selected_latency_ms, 0.0) / latency_range
     latency_score = torch.full_like(task_delta, min(latency_score_value, 1.0))
     quality_violation = (task_delta - float(image_quality_tolerance)).clamp_min(0.0)
     reward = (

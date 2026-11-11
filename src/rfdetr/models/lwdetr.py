@@ -37,7 +37,6 @@ from rfdetr.models.segmentation_head import (
     get_uncertain_point_coords_with_randomness,
     point_sample,
 )
-from rfdetr.models.transformer import flatten_multi_level_features
 from rfdetr.models.transformer import build_transformer
 from rfdetr.util import box_ops
 from rfdetr.util.misc import (
@@ -199,10 +198,12 @@ class LWDETR(nn.Module):
                 complexity_input = top_feature
                 complexity_spatial_shapes = None
             else:
-                complexity_memory, _, _, complexity_spatial_shapes = flatten_multi_level_features(srcs, masks=masks)
-                complexity_token_count = int(complexity_spatial_shapes[0].prod().item())
-                complexity_input = complexity_memory[:, :complexity_token_count, :].detach()
-                complexity_spatial_shapes = complexity_spatial_shapes[:1].detach()
+                # flatten_token 只消费最高层特征；直接从 srcs[0] 重建 token 视图，
+                # 避免多尺度拼接和一次 GPU->CPU 同步。
+                height, width = int(top_feature.shape[-2]), int(top_feature.shape[-1])
+                complexity_input = top_feature.flatten(2).transpose(1, 2)
+                # 该张量只存入 rollout buffer，保持在 CPU 上即可。
+                complexity_spatial_shapes = torch.tensor([[height, width]], dtype=torch.long)
             max_decoder_depth = int(getattr(self.transformer, "dec_layers", 1))
             action_output = pair_controller.get_action(
                 top_feature,
@@ -219,18 +220,24 @@ class LWDETR(nn.Module):
                 raise ValueError("pair_controller action must be a dictionary")
             if "depth" not in action_dict or "query" not in action_dict:
                 raise ValueError("pair_controller must return both depth and query")
-            selected_depth = torch.as_tensor(
-                action_dict["depth"], device=top_feature.device, dtype=torch.long
-            ).reshape(-1)
-            selected_query = torch.as_tensor(
-                action_dict["query"], device=top_feature.device, dtype=torch.long
-            ).reshape(-1)
-            if selected_depth.numel() != 1 or selected_query.numel() != 1:
-                raise ValueError("pair_controller must return one depth and one query for batch_size=1")
-            active_execution = DecoderExecution(
-                depth=int(selected_depth.item()),
-                query=int(selected_query.item()),
-            )
+            if "depth_int" in action_dict and "query_int" in action_dict:
+                active_execution = DecoderExecution(
+                    depth=int(action_dict["depth_int"]),
+                    query=int(action_dict["query_int"]),
+                )
+            else:
+                selected_depth = torch.as_tensor(
+                    action_dict["depth"], device=top_feature.device, dtype=torch.long
+                ).reshape(-1)
+                selected_query = torch.as_tensor(
+                    action_dict["query"], device=top_feature.device, dtype=torch.long
+                ).reshape(-1)
+                if selected_depth.numel() != 1 or selected_query.numel() != 1:
+                    raise ValueError("pair_controller must return one depth and one query for batch_size=1")
+                active_execution = DecoderExecution(
+                    depth=int(selected_depth.item()),
+                    query=int(selected_query.item()),
+                )
             routing_meta = {
                 "action_dict": action_dict,
                 "log_prob": log_prob,

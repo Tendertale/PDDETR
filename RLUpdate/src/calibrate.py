@@ -359,6 +359,46 @@ def measure_pair_latency(
     return metrics
 
 
+def measure_router_overhead_ms(
+    controller: nn.Module,
+    features: torch.Tensor,
+    *,
+    complexity_input: torch.Tensor | None = None,
+    complexity_spatial_shapes: torch.Tensor | None = None,
+    device: torch.device,
+    warmup: int = 50,
+    measure: int = 200,
+) -> LatencyMetrics:
+    """测量 ``TierPairController.get_action`` 一次确定性路由的墙钟开销。
+
+    与 ``measure_pair_latency`` 保持同一同步与计时口径，使得到的开销可作为
+    ``routing_overhead_ms`` 直接并入 Pair 奖励的有效延迟。
+    """
+    if warmup < 0 or measure < 1:
+        raise ValueError("warmup must be nonnegative and measure must be positive")
+    controller.eval()
+
+    def synchronize() -> None:
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+
+    latencies: list[float] = []
+    with torch.no_grad():
+        for index in range(warmup + measure):
+            synchronize()
+            started_at = time.perf_counter()
+            controller.get_action(
+                features,
+                deterministic=True,
+                complexity_input=complexity_input,
+                complexity_spatial_shapes=complexity_spatial_shapes,
+            )
+            synchronize()
+            if index >= warmup:
+                latencies.append((time.perf_counter() - started_at) * 1000.0)
+    return summarize_latency_samples(latencies)
+
+
 def _ensure_output_path(output: Path, overwrite: bool) -> None:
     if output.exists() and not overwrite:
         raise FileExistsError(f"Output already exists: {output}. Use --overwrite to replace it.")

@@ -120,6 +120,8 @@ class TierPairController(nn.Module):
         action: dict[str, Any] = {
             "depth": torch.full_like(executed, pair.key.depth),
             "query": torch.full_like(executed, pair.key.query),
+            "depth_int": int(pair.key.depth),
+            "query_int": int(pair.key.query),
             "pair_id": pair.key.pair_id,
             "raw_tier_action": requested,
             "requested_tier": requested,

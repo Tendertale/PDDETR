@@ -24,6 +24,19 @@ class ComplexityOutput:
     aux_loss: torch.Tensor | None  # 辅助回归 MSE loss, 训练时从 targets 计算
     feature_map: torch.Tensor | None = None
 
+def first_spatial_shape(
+    spatial_shapes: torch.Tensor | Sequence[Sequence[int]],
+) -> tuple[int, int]:
+    """读取第一层特征的 ``(H, W)``，避免为非计算用途搬运 device 张量。"""
+    if torch.is_tensor(spatial_shapes):
+        first = spatial_shapes[0]
+        if first.device.type == "cpu":
+            return int(first[0]), int(first[1])
+        values = first.tolist()
+        return int(values[0]), int(values[1])
+    return int(spatial_shapes[0][0]), int(spatial_shapes[0][1])
+
+
 def compute_ccm_aux_targets(targets: list[dict]) -> torch.Tensor | None:
     """从 COCO 标注计算 CCM v2 的辅助回归目标。
 
@@ -76,11 +89,15 @@ class CountingComplexityModule(nn.Module):
         self.hidden_channels = int(hidden_channels)
         self.num_buckets = int(num_buckets)
         self.embedding_dim = int(num_buckets if embedding_dim is None else embedding_dim)
-        self.proj_channels = 512
+        self.proj_channels = self.hidden_channels
+        mid_channels = max(16, self.hidden_channels // 2)
         self.proj = nn.Conv2d(self.in_channels, self.proj_channels, kernel_size=1)
-        self.counter = self._make_dilated_stack((512, 256, 256), in_channels=self.proj_channels)
+        self.counter = self._make_dilated_stack(
+            (self.hidden_channels, mid_channels, mid_channels),
+            in_channels=self.proj_channels,
+        )
         self.pool = nn.AdaptiveAvgPool2d((1, 1))
-        self.regressor = nn.Linear(256, self.embedding_dim)
+        self.regressor = nn.Linear(mid_channels, self.embedding_dim)
         self.aux_head = nn.Linear(self.embedding_dim, 3)
         self.complexity_head = nn.Linear(self.embedding_dim, 1)
 
@@ -114,9 +131,7 @@ class CountingComplexityModule(nn.Module):
             raise ValueError(f"features must be [B,C,H,W] or [B,HW,C], got {tuple(features.shape)}")
         if spatial_shapes is None:
             raise ValueError("spatial_shapes is required when features are flattened memory")
-        first_shape = torch.as_tensor(spatial_shapes, device=features.device)[0]
-        height = int(first_shape[0].item())
-        width = int(first_shape[1].item())
+        height, width = first_spatial_shape(spatial_shapes)
         token_count = height * width
         if token_count <= 0 or token_count > features.shape[1]:
             raise ValueError(f"invalid first spatial shape {(height, width)} for memory shape {tuple(features.shape)}")

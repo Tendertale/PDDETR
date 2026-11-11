@@ -57,6 +57,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--collapse-penalty-coef", type=float, default=None)
     parser.add_argument("--entropy-coef", type=float, default=None)
     parser.add_argument("--margin-threshold", type=float, default=None)
+    parser.add_argument("--routing-overhead-ms", type=float, default=None)
     parser.add_argument("--complexity-bypass-threshold", type=float, default=None)
     parser.add_argument(
         "--ccm-variant",

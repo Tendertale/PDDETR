@@ -9,6 +9,7 @@ import hashlib
 import itertools
 import math
 import random
+import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -153,18 +154,40 @@ def build_criterion(config: TrainConfig, wrapper: Any) -> Any:
     return criterion
 
 
+_FINAL_TASK_LOSS_NAMES = ("loss_ce", "loss_bbox", "loss_giou", "loss_mask_ce", "loss_mask_dice")
+_EXCLUDED_LOSS_NAMES = frozenset({"class_error", "cardinality_error"})
+_AUX_LOSS_SUFFIX = re.compile(r"_(\d+|enc)$")
+
+
 def _weighted_detection_losses(
     criterion: Any, outputs: Mapping[str, Any], targets: Sequence[Mapping[str, Any]]
 ) -> dict[str, Tensor]:
-    losses = criterion(outputs, targets)
+    # 只对最终层输出做 Hungarian 匹配；aux/enc 层损失会让 total 随执行深度漂移。
+    final_outputs = {
+        name: value
+        for name, value in outputs.items()
+        if name not in {"aux_outputs", "enc_outputs"}
+    }
+    losses = criterion(final_outputs, targets)
     if not isinstance(losses, Mapping):
         raise ValueError("criterion must return a mapping of named losses")
-    weight_dict = getattr(criterion, "weight_dict", {})
-    weighted = {
-        name: value * float(weight_dict.get(name, 1.0))
-        for name, value in losses.items()
-        if torch.is_tensor(value)
-    }
+    weight_dict = getattr(criterion, "weight_dict", {}) or {}
+    def _kept(name: str) -> bool:
+        return name not in _EXCLUDED_LOSS_NAMES and _AUX_LOSS_SUFFIX.search(name) is None
+
+    if weight_dict:
+        weighted = {
+            name: value * float(weight_dict[name])
+            for name, value in losses.items()
+            if torch.is_tensor(value) and name in weight_dict and name in _FINAL_TASK_LOSS_NAMES
+        }
+    else:
+        # 单元测试桩 criterion 没有 weight_dict；保留非日志/非 aux 的张量项。
+        weighted = {
+            name: value
+            for name, value in losses.items()
+            if torch.is_tensor(value) and _kept(name)
+        }
     if not weighted:
         raise ValueError("criterion returned no tensor losses")
     total = torch.stack([value.reshape(()) for value in weighted.values()]).sum()
@@ -421,6 +444,7 @@ class TierPPOWorkflow:
                     quality_temperature=self.config.tier_ppo.quality_temperature,
                     image_quality_tolerance=self.config.tier_ppo.image_quality_tolerance,
                     quality_penalty_coef=self.config.tier_ppo.quality_penalty_coef,
+                    routing_overhead_ms=self.config.tier_ppo.routing_overhead_ms,
                 )
             state = _strip_single_image_batch(routing_meta.get("state_feature"))
             if state is None:
@@ -621,6 +645,7 @@ class TierPPOWorkflow:
             "feature_dim": self.agent.router.feature_dim,
             "router_hidden_dim": self.agent.router.hidden_dim,
             "margin_threshold": tier.margin_threshold,
+            "routing_overhead_ms": tier.routing_overhead_ms,
         }
 
     def run(self) -> dict[str, Any]:

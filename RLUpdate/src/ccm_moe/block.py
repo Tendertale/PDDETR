@@ -58,6 +58,8 @@ class CcmEsMoEBlock(nn.Module):
 
         self._last_aux: torch.Tensor | None = None
         self._last_snapshot: dict[str, Any] = {}
+        self._last_topk_indices: torch.Tensor | None = None
+        self._last_topk_weights: torch.Tensor | None = None
 
     @property
     def aux_loss(self) -> torch.Tensor | None:
@@ -66,7 +68,12 @@ class CcmEsMoEBlock(nn.Module):
 
     def routing_snapshot(self) -> dict[str, Any]:
         """诊断信息：usage / importance / top-k 等。"""
-        return dict(self._last_snapshot)
+        snapshot = dict(self._last_snapshot)
+        if self._last_topk_indices is not None:
+            snapshot["topk_indices"] = self._last_topk_indices.cpu().tolist()
+        if self._last_topk_weights is not None:
+            snapshot["topk_weights"] = self._last_topk_weights.cpu().tolist()
+        return snapshot
 
     def set_temperature(self, temperature: float) -> None:
         self.router.set_temperature(temperature)
@@ -92,6 +99,8 @@ class CcmEsMoEBlock(nn.Module):
         if self.shared_expert is not None:
             mixed = mixed + self.shared_expert(x)
 
+        self._last_topk_indices = route.topk_indices.detach()
+        self._last_topk_weights = route.topk_weights.detach()
         if self.training and route.usage_frequency is not None and route.importance is not None:
             aux, breakdown = compute_moe_aux_loss(
                 router_probs=route.router_probs,
@@ -102,17 +111,10 @@ class CcmEsMoEBlock(nn.Module):
                 router_z_loss_coeff=self.router_z_loss_coeff,
             )
             self._last_aux = aux
-            self._last_snapshot = {
-                **breakdown,
-                "topk_indices": route.topk_indices.detach().cpu().tolist(),
-                "topk_weights": route.topk_weights.detach().cpu().tolist(),
-            }
+            self._last_snapshot = dict(breakdown)
         else:
             self._last_aux = None
-            self._last_snapshot = {
-                "topk_indices": route.topk_indices.detach().cpu().tolist(),
-                "topk_weights": route.topk_weights.detach().cpu().tolist(),
-            }
+            self._last_snapshot = {}
 
         return mixed
 

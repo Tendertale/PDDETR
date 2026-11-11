@@ -12,7 +12,11 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from RLUpdate.src.complexity import ComplexityOutput, compute_ccm_aux_targets
+from RLUpdate.src.complexity import (
+    ComplexityOutput,
+    compute_ccm_aux_targets,
+    first_spatial_shape,
+)
 
 
 def _resolve_embedding_dim(num_buckets: int, embedding_dim: int | None) -> int:
@@ -131,9 +135,7 @@ class LightConvCCM(nn.Module):
             raise ValueError(f"features must be [B,C,H,W] or [B,HW,C], got {tuple(features.shape)}")
         if spatial_shapes is None:
             raise ValueError("spatial_shapes is required when features are flattened memory")
-        first_shape = torch.as_tensor(spatial_shapes, device=features.device)[0]
-        height = int(first_shape[0].item())
-        width = int(first_shape[1].item())
+        height, width = first_spatial_shape(spatial_shapes)
         token_count = height * width
         if token_count <= 0 or token_count > features.shape[1]:
             raise ValueError(f"invalid spatial shape {(height, width)} for {features.shape[1]} tokens")
@@ -223,9 +225,7 @@ class SlimDilatedCCM(nn.Module):
             raise ValueError(f"features must be [B,C,H,W] or [B,HW,C], got {tuple(features.shape)}")
         if spatial_shapes is None:
             raise ValueError("spatial_shapes is required when features are flattened memory")
-        first_shape = torch.as_tensor(spatial_shapes, device=features.device)[0]
-        height = int(first_shape[0].item())
-        width = int(first_shape[1].item())
+        height, width = first_spatial_shape(spatial_shapes)
         token_count = height * width
         if token_count <= 0 or token_count > features.shape[1]:
             raise ValueError(f"invalid spatial shape {(height, width)} for {features.shape[1]} tokens")

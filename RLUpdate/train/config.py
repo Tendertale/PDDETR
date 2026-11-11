@@ -158,6 +158,7 @@ class TierPPOConfig:
     collapse_penalty_coef: float = 0.1
     entropy_coef: float = 0.01
     margin_threshold: float = 0.15
+    routing_overhead_ms: float = 0.0
     complexity_bypass_threshold: float | None = None
     ccm_variant: str = "baseline"
     ccm_hidden_channels: int | None = None
@@ -190,6 +191,7 @@ class TierPPOConfig:
             "collapse_penalty_coef",
             "entropy_coef",
             "margin_threshold",
+            "routing_overhead_ms",
         ):
             _require_nonnegative_float(getattr(self, field_name), field_name)
         if self.complexity_bypass_threshold is not None:
@@ -413,6 +415,7 @@ def resolve_config(args: Namespace, now: datetime | None = None) -> TrainConfig:
         "collapse_penalty_coef": getattr(args, "collapse_penalty_coef", None),
         "entropy_coef": getattr(args, "entropy_coef", None),
         "margin_threshold": getattr(args, "margin_threshold", None),
+        "routing_overhead_ms": getattr(args, "routing_overhead_ms", None),
         "complexity_bypass_threshold": getattr(args, "complexity_bypass_threshold", None),
         "ccm_variant": getattr(args, "ccm_variant", None),
         "ccm_hidden_channels": getattr(args, "ccm_hidden_channels", None),
@@ -471,6 +474,7 @@ def resolve_config(args: Namespace, now: datetime | None = None) -> TrainConfig:
         collapse_penalty_coef=float(tier_data.get("collapse_penalty_coef", 0.1)),
         entropy_coef=float(tier_data.get("entropy_coef", 0.01)),
         margin_threshold=float(tier_data.get("margin_threshold", 0.15)),
+        routing_overhead_ms=float(tier_data.get("routing_overhead_ms", 0.0)),
         complexity_bypass_threshold=tier_data.get("complexity_bypass_threshold"),
         ccm_variant=str(tier_data.get("ccm_variant", "baseline")),
         ccm_hidden_channels=(int(tier_data["ccm_hidden_channels"]) if tier_data.get("ccm_hidden_channels") is not None else None),
