@@ -10,6 +10,10 @@ import torch
 from torch import nn
 
 from RLUpdate.catalog.provenance import sha256_file
+from rfdetr.models.backbone.encoder_pruning import (
+    compressed_encoder_stage,
+    load_compressed_encoder_checkpoint,
+)
 from rfdetr.models.backbone.ffn_routing import (
     FullLightDynamicFFN,
     apply_dynamic_full_light_ffn,
@@ -18,6 +22,7 @@ from rfdetr.models.backbone.ffn_routing import (
 
 
 DYNAMIC_BACKBONE_ARTIFACT_TYPE = "dynamic_full_light_backbone_modules"
+COMPRESSED_BACKBONE_ARTIFACT_TYPE = "compressed_encoder_checkpoint"
 CCM_ARTIFACT_TYPE = "ccm_pretrained_on_dynamic_backbone"
 
 
@@ -29,6 +34,8 @@ class DynamicBackboneLoadReport:
     model_size: str
     layer_indices: tuple[int, ...]
     light_scale: float
+    artifact_type: str = DYNAMIC_BACKBONE_ARTIFACT_TYPE
+    stage: str | None = None
 
 
 @dataclass(frozen=True)
@@ -100,6 +107,33 @@ def load_dynamic_backbone_modules(
         torch.load(artifact, map_location="cpu", weights_only=False),
         "Dynamic Backbone artifact",
     )
+    stage = compressed_encoder_stage(payload)
+    if stage is not None:
+        # 压缩 Encoder 检查点是 base_detector_pth 之上的整个 backbone 状态。
+        recorded_source = Path(str(payload.get("source_checkpoint_path", ""))).expanduser()
+        actual_base_hash = sha256_file(base_detector)
+        if recorded_source.exists():
+            if sha256_file(recorded_source.resolve()) != actual_base_hash:
+                raise ValueError("compressed Encoder checkpoint references a different base detector")
+        elif recorded_source.name != base_detector.name:
+            raise ValueError("compressed Encoder source_checkpoint_path does not match base_detector_pth")
+        model_size = str(payload.get("model_size", "")).strip().lower()
+        if (expected_model_size is not None and model_size
+                and model_size != expected_model_size.strip().lower()):
+            raise ValueError(
+                f"compressed Encoder model_size mismatch: {model_size!r} != {expected_model_size!r}"
+            )
+        load_compressed_encoder_checkpoint(artifact, unwrap_detector(wrapper), "cpu")
+        return DynamicBackboneLoadReport(
+            artifact_path=artifact,
+            artifact_sha256=sha256_file(artifact),
+            base_detector_sha256=actual_base_hash,
+            model_size=model_size or str(expected_model_size or ""),
+            layer_indices=(),
+            light_scale=1.0,
+            artifact_type=COMPRESSED_BACKBONE_ARTIFACT_TYPE,
+            stage=stage,
+        )
     if payload.get("artifact_type") != DYNAMIC_BACKBONE_ARTIFACT_TYPE:
         raise ValueError(
             f"Dynamic Backbone artifact_type must be {DYNAMIC_BACKBONE_ARTIFACT_TYPE!r}"
@@ -219,6 +253,7 @@ def load_pretrained_ccm(
 
 __all__ = [
     "CCM_ARTIFACT_TYPE",
+    "COMPRESSED_BACKBONE_ARTIFACT_TYPE",
     "DYNAMIC_BACKBONE_ARTIFACT_TYPE",
     "CcmLoadReport",
     "DynamicBackboneLoadReport",

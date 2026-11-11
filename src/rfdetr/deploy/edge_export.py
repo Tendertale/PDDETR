@@ -59,23 +59,25 @@ def build_edge_model(kind: str, checkpoint: str | Path, device: torch.device,
         load_stage2_checkpoint,
     )
 
-    if kind in {"stage1", "stage2"} and base_checkpoint is None:
-        raise ValueError(f"--base-checkpoint is required for kind={kind}")
     config_cls = RFDETRNanoConfig if kind == "nano" else RFDETRMediumConfig
     base = Path(base_checkpoint) if base_checkpoint is not None else Path(checkpoint)
-    args = populate_args(**config_cls(pretrain_weights=str(base), device=device.type).model_dump())
+    no_base = kind in {"stage1", "stage2"} and base_checkpoint is None
+    args = populate_args(**config_cls(
+        pretrain_weights=None if no_base else str(base), device=device.type
+    ).model_dump())
     result = build_model(args)
     model = result[0] if isinstance(result, tuple) else result
 
-    state = torch.load(base, map_location="cpu", weights_only=False)
-    state = state["model"] if isinstance(state, dict) and "model" in state else state
-    incompatible = model.load_state_dict(state, strict=False)
-    if incompatible.missing_keys or incompatible.unexpected_keys:
-        raise RuntimeError(
-            "Base checkpoint is incompatible with the built model: "
-            f"missing={incompatible.missing_keys[:8]}, "
-            f"unexpected={incompatible.unexpected_keys[:8]}"
-        )
+    if not no_base:
+        state = torch.load(base, map_location="cpu", weights_only=False)
+        state = state["model"] if isinstance(state, dict) and "model" in state else state
+        incompatible = model.load_state_dict(state, strict=False)
+        if incompatible.missing_keys or incompatible.unexpected_keys:
+            raise RuntimeError(
+                "Base checkpoint is incompatible with the built model: "
+                f"missing={incompatible.missing_keys[:8]}, "
+                f"unexpected={incompatible.unexpected_keys[:8]}"
+            )
 
     payload = None
     if kind == "stage1":
@@ -197,6 +199,163 @@ def export_edge_onnx(model: nn.Module, resolution: int, output_file: str | Path,
     onnx.checker.check_model(onnx_model)
     onnx.shape_inference.infer_shapes(onnx_model)
     return output_file
+
+
+class _SplitEncoderWrapper(nn.Module):
+    """uint8 NHWC RGB input -> projector feature levels ``feat_0..feat_{n-1}``."""
+
+    def __init__(self, detector: nn.Module) -> None:
+        super().__init__()
+        self.detector = detector
+
+    def forward(self, images: torch.Tensor):
+        tensors = images.permute(0, 3, 1, 2).to(torch.float32)
+        srcs, _poss = self.detector.forward_backbone_export(tensors)
+        return tuple(srcs)
+
+
+class _SplitDecoderWrapper(nn.Module):
+    """Feature levels + baked position encodings -> fixed ``(D, Q)`` outputs."""
+
+    def __init__(self, detector: nn.Module, poss, depth: int, query: int) -> None:
+        super().__init__()
+        self.detector = detector
+        self.depth = int(depth)
+        self.query = int(query)
+        self._pos_count = len(poss)
+        for index, pos in enumerate(poss):
+            self.register_buffer(f"_pos_{index}", pos)
+
+    def forward(self, *feats: torch.Tensor):
+        from rfdetr.models.decoder_execution import DecoderExecution
+
+        poss = [getattr(self, f"_pos_{index}") for index in range(self._pos_count)]
+        execution = DecoderExecution(depth=self.depth, query=self.query)
+        return self.detector.forward_decoder_export(list(feats), poss, execution)
+
+
+class _SplitRouterWrapper(nn.Module):
+    """feat_0 -> (tier logits [1,4], complexity_score [1])."""
+
+    def __init__(self, router: nn.Module) -> None:
+        super().__init__()
+        self.router = router
+
+    def forward(self, feat0: torch.Tensor):
+        encoding = self.router.encode(feat0, complexity_input=feat0)
+        if encoding.complexity_output is None:
+            score = torch.zeros(feat0.shape[0], dtype=feat0.dtype, device=feat0.device)
+        else:
+            score = encoding.complexity_output.score.reshape(-1)
+        return encoding.logits, score
+
+
+def _export_graph(wrapper: nn.Module, inputs: tuple, output_file: Path,
+                  input_names: list[str], output_names: list[str],
+                  device: torch.device) -> Path:
+    import inspect
+
+    import onnx
+
+    wrapper = wrapper.to(device).eval()
+    inputs = tuple(t.to(device) for t in inputs)
+    export_kwargs = {}
+    if "dynamo" in inspect.signature(torch.onnx.export).parameters:
+        export_kwargs["dynamo"] = False
+    output_file = Path(output_file)
+    output_file.parent.mkdir(parents=True, exist_ok=True)
+    torch.onnx.export(
+        wrapper,
+        inputs,
+        str(output_file),
+        input_names=input_names,
+        output_names=output_names,
+        export_params=True,
+        keep_initializers_as_inputs=False,
+        do_constant_folding=True,
+        verbose=False,
+        opset_version=OPSET_VERSION,
+        dynamic_axes=None,
+        **export_kwargs,
+    )
+    onnx_model = onnx.load(str(output_file))
+    onnx.checker.check_model(onnx_model)
+    onnx.shape_inference.infer_shapes(onnx_model)
+    return output_file
+
+
+@torch.no_grad()
+def export_split_edge_onnx(model: nn.Module, inference_policy: nn.Module,
+                           pairs, resolution: int, out_dir: str | Path,
+                           device: torch.device, *,
+                           routes=None,
+                           margin_threshold: float,
+                           complexity_bypass_threshold: float | None,
+                           metadata=None) -> Path:
+    """Export shared encoder + router + fixed-pair decoders as separate graphs.
+
+    ``model`` must already be in export mode with the position encoding baked
+    and input normalization folded (same preparation as ``export_edge_onnx``).
+    ``pairs`` is a sequence of ``(depth, query)``; ``routes`` optionally maps
+    route names to the ordered 4-tier list of those pairs. Position encodings
+    depend only on the input shape, so they are computed once here and baked
+    into each decoder graph.
+    """
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dummy = torch.zeros(1, resolution, resolution, 3, dtype=torch.uint8, device=device)
+    srcs, poss = model.forward_backbone_export(
+        dummy.permute(0, 3, 1, 2).to(torch.float32))
+    n_levels = len(srcs)
+    feat_names = [f"feat_{i}" for i in range(n_levels)]
+
+    encoder_path = _export_graph(
+        _SplitEncoderWrapper(model), (dummy,), out_dir / "encoder.onnx",
+        ["images"], feat_names, device)
+
+    router = getattr(inference_policy, "router", inference_policy)
+    router_path = _export_graph(
+        _SplitRouterWrapper(router), (srcs[0],), out_dir / "router.onnx",
+        ["feat_0"], ["logits", "complexity_score"], device)
+
+    unique_pairs = sorted({(int(d), int(q)) for d, q in pairs})
+    decoders: dict[str, dict[str, object]] = {}
+    for depth, query in unique_pairs:
+        key = f"d{depth}_q{query}"
+        path = _export_graph(
+            _SplitDecoderWrapper(model, poss, depth, query), tuple(srcs),
+            out_dir / f"decoder_{key}.onnx", feat_names, ["boxes", "logits"], device)
+        decoders[key] = {"file": path.name, "depth": depth, "query": query}
+
+    files = {"encoder": encoder_path.name, "router": router_path.name,
+             **{key: spec["file"] for key, spec in decoders.items()}}
+    manifest = {
+        "schema_version": 1,
+        "kind": "split_edge",
+        "resolution": int(resolution),
+        "opset": OPSET_VERSION,
+        "input": {"name": "images", "dtype": "uint8", "layout": "NHWC",
+                  "shape": [1, int(resolution), int(resolution), 3],
+                  "order": "RGB", "range": [0, 255]},
+        "features": {name: {"dtype": "float32", "shape": list(srcs[i].shape)}
+                     for i, name in enumerate(feat_names)},
+        "encoder": {"file": encoder_path.name},
+        "router": {"file": router_path.name,
+                   "margin_threshold": float(margin_threshold),
+                   "complexity_bypass_threshold": (
+                       None if complexity_bypass_threshold is None
+                       else float(complexity_bypass_threshold))},
+        "decoders": decoders,
+        "routes": ({name: [f"d{int(d)}_q{int(q)}" for d, q in tier_pairs]
+                    for name, tier_pairs in routes.items()}
+                   if routes is not None else {}),
+        "num_classes": int(model.class_embed.out_features),
+        "num_select": int(getattr(model, "num_select", model.num_queries)),
+        "sha256": {name: sha256_file(out_dir / file) for name, file in files.items()},
+        "metadata": dict(metadata) if metadata else {},
+    }
+    write_json(out_dir / "split_manifest.json", manifest)
+    return out_dir / "split_manifest.json"
 
 
 def preprocess_reference(uint8_nhwc: np.ndarray, device: torch.device) -> torch.Tensor:

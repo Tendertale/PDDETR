@@ -101,45 +101,54 @@ class Model:
                 download_pretrain_weights(args.pretrain_weights, redownload=True)
                 checkpoint = torch.load(args.pretrain_weights, map_location="cpu", weights_only=False)
 
-            # Extract class_names from checkpoint if available
-            if "args" in checkpoint and hasattr(checkpoint["args"], "class_names"):
-                self.args.class_names = checkpoint["args"].class_names
-                self.class_names = checkpoint["args"].class_names
-
-            checkpoint_num_classes = checkpoint["model"]["class_embed.bias"].shape[0]
-            if checkpoint_num_classes != args.num_classes + 1:
-                logger.warning(
-                    f"Reinitializing detection head with {checkpoint_num_classes - 1} classes based on pretrained weights,"
-                    f" configured for {args.num_classes}."
+            from rfdetr.models.backbone.encoder_pruning import (
+                compressed_encoder_stage, load_compressed_encoder_checkpoint,
+            )
+            if compressed_encoder_stage(checkpoint) is not None:
+                logger.info("Loading compressed-encoder stage checkpoint")
+                self.model, _ = load_compressed_encoder_checkpoint(
+                    args.pretrain_weights, self.model, "cpu"
                 )
-                self.reinitialize_detection_head(checkpoint_num_classes)
-            # add support to exclude_keys
-            # e.g., when load object365 pretrain, do not load `class_embed.[weight, bias]`
-            if args.pretrain_exclude_keys is not None:
-                assert isinstance(args.pretrain_exclude_keys, list)
-                for exclude_key in args.pretrain_exclude_keys:
-                    checkpoint["model"].pop(exclude_key)
-            if args.pretrain_keys_modify_to_load is not None:
-                from rfdetr.util.obj365_to_coco_model import get_coco_pretrain_from_obj365
+            else:
+                # Extract class_names from checkpoint if available
+                if "args" in checkpoint and hasattr(checkpoint["args"], "class_names"):
+                    self.args.class_names = checkpoint["args"].class_names
+                    self.class_names = checkpoint["args"].class_names
 
-                assert isinstance(args.pretrain_keys_modify_to_load, list)
-                for modify_key_to_load in args.pretrain_keys_modify_to_load:
-                    try:
-                        checkpoint["model"][modify_key_to_load] = get_coco_pretrain_from_obj365(
-                            model_without_ddp.state_dict()[modify_key_to_load], checkpoint["model"][modify_key_to_load]
-                        )
-                    except:
-                        logger.error(f"Failed to load {modify_key_to_load}, deleting from checkpoint")
-                        checkpoint["model"].pop(modify_key_to_load)
+                checkpoint_num_classes = checkpoint["model"]["class_embed.bias"].shape[0]
+                if checkpoint_num_classes != args.num_classes + 1:
+                    logger.warning(
+                        f"Reinitializing detection head with {checkpoint_num_classes - 1} classes based on pretrained weights,"
+                        f" configured for {args.num_classes}."
+                    )
+                    self.reinitialize_detection_head(checkpoint_num_classes)
+                # add support to exclude_keys
+                # e.g., when load object365 pretrain, do not load `class_embed.[weight, bias]`
+                if args.pretrain_exclude_keys is not None:
+                    assert isinstance(args.pretrain_exclude_keys, list)
+                    for exclude_key in args.pretrain_exclude_keys:
+                        checkpoint["model"].pop(exclude_key)
+                if args.pretrain_keys_modify_to_load is not None:
+                    from rfdetr.util.obj365_to_coco_model import get_coco_pretrain_from_obj365
 
-            # we may want to resume training with a smaller number of groups for group detr
-            num_desired_queries = args.num_queries * args.group_detr
-            query_param_names = ["refpoint_embed.weight", "query_feat.weight"]
-            for name, state in checkpoint["model"].items():
-                if any(name.endswith(x) for x in query_param_names):
-                    checkpoint["model"][name] = state[:num_desired_queries]
+                    assert isinstance(args.pretrain_keys_modify_to_load, list)
+                    for modify_key_to_load in args.pretrain_keys_modify_to_load:
+                        try:
+                            checkpoint["model"][modify_key_to_load] = get_coco_pretrain_from_obj365(
+                                model_without_ddp.state_dict()[modify_key_to_load], checkpoint["model"][modify_key_to_load]
+                            )
+                        except:
+                            logger.error(f"Failed to load {modify_key_to_load}, deleting from checkpoint")
+                            checkpoint["model"].pop(modify_key_to_load)
 
-            self.model.load_state_dict(checkpoint["model"], strict=False)
+                # we may want to resume training with a smaller number of groups for group detr
+                num_desired_queries = args.num_queries * args.group_detr
+                query_param_names = ["refpoint_embed.weight", "query_feat.weight"]
+                for name, state in checkpoint["model"].items():
+                    if any(name.endswith(x) for x in query_param_names):
+                        checkpoint["model"][name] = state[:num_desired_queries]
+
+                self.model.load_state_dict(checkpoint["model"], strict=False)
 
         if args.backbone_lora:
             logger.info("Applying LORA to backbone")

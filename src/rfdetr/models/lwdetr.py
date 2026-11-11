@@ -348,17 +348,35 @@ class LWDETR(nn.Module):
         """
         self.pair_controller = controller
 
-    def forward_export(self, tensors):
+    def forward_backbone_export(self, tensors):
+        """导出图的主干段：图像张量 -> 投影特征与位置编码。"""
         srcs, _, poss = self.backbone(tensors)
-        # only use one group in inference
-        refpoint_embed_weight = self.refpoint_embed.weight[: self.num_queries]
-        query_feat_weight = self.query_feat.weight[: self.num_queries]
+        return srcs, poss
+
+    def forward_decoder_export(self, srcs, poss, decoder_execution: DecoderExecution | None = None,
+                               input_hw=None):
+        """导出图的解码段：可选按固定 Pair (D,Q) 执行。"""
+        if decoder_execution is not None:
+            decoder_execution.validate(
+                max_depth=int(getattr(self.transformer, "dec_layers", 0)),
+                max_query=int(self.num_queries),
+                batch_size=int(srcs[0].shape[0]),
+            )
+            run_layers = decoder_execution.depth
+            refpoint_embed_weight = self.refpoint_embed.weight[: decoder_execution.query]
+            query_feat_weight = self.query_feat.weight[: decoder_execution.query]
+        else:
+            run_layers = None
+            # only use one group in inference
+            refpoint_embed_weight = self.refpoint_embed.weight[: self.num_queries]
+            query_feat_weight = self.query_feat.weight[: self.num_queries]
 
         hs, ref_unsigmoid, hs_enc, ref_enc = self.transformer(
-            srcs, None, poss, refpoint_embed_weight, query_feat_weight
+            srcs, None, poss, refpoint_embed_weight, query_feat_weight, run_layers=run_layers
         )
 
         outputs_masks = None
+        input_hw = srcs[0].shape[-2:] if input_hw is None else input_hw
 
         if hs is not None:
             if self.bbox_reparam:
@@ -375,7 +393,7 @@ class LWDETR(nn.Module):
                     [
                         hs,
                     ],
-                    tensors.shape[-2:],
+                    input_hw,
                 )[0]
         else:
             assert self.two_stage, "if not using decoder, two_stage must be True"
@@ -387,7 +405,7 @@ class LWDETR(nn.Module):
                     [
                         hs_enc,
                     ],
-                    tensors.shape[-2:],
+                    input_hw,
                     skip_blocks=True,
                 )[0]
 
@@ -395,6 +413,12 @@ class LWDETR(nn.Module):
             return outputs_coord, outputs_class, outputs_masks
         else:
             return outputs_coord, outputs_class
+
+    def forward_export(self, tensors, decoder_execution: DecoderExecution | None = None):
+        srcs, poss = self.forward_backbone_export(tensors)
+        return self.forward_decoder_export(
+            srcs, poss, decoder_execution, input_hw=tensors.shape[-2:]
+        )
 
     @torch.jit.unused
     def _set_aux_loss(self, outputs_class, outputs_coord, outputs_masks):

@@ -98,3 +98,13 @@ def get_default_resolution(model_size: str) -> int:
 def build_model_wrapper(model_size: str, **kwargs: Any) -> "RFDETR":
     """按已验证规格构建 RF-DETR 包装器，供各阶段共享同一模型入口。"""
     return get_model_spec(model_size).wrapper_cls()(**kwargs)
+
+
+def is_compressed_encoder_checkpoint(path: str) -> bool:
+    """判断权重文件是否为自包含的 Stage 1/2 dense 压缩检查点。"""
+    import torch
+
+    from rfdetr.models.backbone.encoder_pruning import compressed_encoder_stage
+
+    payload = torch.load(path, map_location="cpu", weights_only=False)
+    return compressed_encoder_stage(payload) is not None

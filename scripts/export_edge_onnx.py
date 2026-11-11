@@ -126,13 +126,22 @@ def main() -> None:
                         help="Medium base weights; required for stage1/stage2")
     parser.add_argument("--resolution", type=int, required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--coco-root", type=Path, required=True)
+    parser.add_argument("--coco-root", type=Path, default=None,
+                        help="required in single-graph mode; optional consistency check in --split")
     parser.add_argument("--refs", type=int, default=16)
     parser.add_argument("--seed", type=int, default=FIXED_SEED)
     parser.add_argument("--ort-threads", type=int, default=8)
     parser.add_argument("--stage2-config", type=Path, default=None)
     parser.add_argument("--git-sha", type=str, default=None,
                         help="override get_sha() when the workspace is not a git repo")
+    parser.add_argument("--split", action="store_true",
+                        help="export shared encoder + router + fixed-pair decoder graphs")
+    parser.add_argument("--router-artifact", type=Path, default=None)
+    parser.add_argument("--catalog", type=Path, default=None)
+    parser.add_argument("--routes", type=str, default=None,
+                        help="comma-separated route names (default: all catalog routes)")
+    parser.add_argument("--pairs", type=str, default=None,
+                        help="override decoder pairs as D:Q,D:Q,...")
     args = parser.parse_args()
 
     device = torch.device("cpu")
@@ -144,6 +153,12 @@ def main() -> None:
     print(f"[export] building kind={args.kind} res={args.resolution}", flush=True)
     model, margs, payload = build_edge_model(
         args.kind, args.checkpoint, device, args.base_checkpoint)
+
+    if args.split:
+        _run_split(args, model, margs, device, t0)
+        return
+    if args.coco_root is None:
+        parser.error("--coco-root is required in single-graph mode")
 
     out_dir = args.out
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -244,6 +259,120 @@ def _git_sha() -> str:
         return get_sha()
     except Exception:
         return "unknown"
+
+
+def _run_split(args, model, margs, device, t0) -> None:
+    """Shared encoder + router + fixed-pair decoders, with optional COCO check."""
+    from rfdetr.deploy.edge_export import export_split_edge_onnx
+    from RLUpdate.catalog.serialization import load_action_catalog
+    from RLUpdate.runtime.controller import TierPairController
+    from RLUpdate.runtime.inference_policy import build_inference_policy
+    from RLUpdate.train.artifacts import load_router_artifact
+
+    if args.router_artifact is None or args.catalog is None:
+        raise ValueError("--split requires --router-artifact and --catalog")
+    router_artifact = load_router_artifact(args.router_artifact)
+    policy = build_inference_policy(router_artifact).to(device).eval()
+    catalog = load_action_catalog(args.catalog)
+    ccm_config = router_artifact["ccm_config"]
+    margin = float(ccm_config["margin_threshold"])
+    bypass = ccm_config.get("complexity_bypass_threshold")
+
+    route_names = ([name.strip() for name in args.routes.split(",") if name.strip()]
+                   if args.routes else [route.value for route in catalog.routes])
+    routes = {}
+    pair_set: set[tuple[int, int]] = set()
+    for name in route_names:
+        from RLUpdate.catalog.models import ObjectiveRoute
+
+        route = ObjectiveRoute(name)
+        tier_pairs = [catalog.resolve(route, tier) for tier in range(4)]
+        routes[name] = [(pair.key.depth, pair.key.query) for pair in tier_pairs]
+        pair_set.update(routes[name])
+    if args.pairs:
+        pair_set = {tuple(int(v) for v in item.split(":")) for item in args.pairs.split(",")}
+        routes = {name: [pair for pair in routes[name] if pair in pair_set]
+                  for name in routes}
+        for name, tier_pairs in routes.items():
+            if len(tier_pairs) != 4:
+                raise ValueError(f"--pairs must still cover every tier of route {name!r}")
+
+    out_dir = args.out
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Eager dynamic-route references BEFORE model.export() changes forward.
+    refs = []
+    if args.coco_root is not None:
+        controller_route = route_names[0]
+        controller = TierPairController(
+            agent=policy, catalog=catalog, route=controller_route,
+            margin_threshold=margin,
+        ).to(device).eval()
+        model.set_pair_controller(controller)
+        images_meta = select_val_images(args.coco_root, args.refs, args.seed)
+        with torch.no_grad():
+            for entry in images_meta:
+                u8, _hw = edge_runtime.preprocess(entry["path"], args.resolution)
+                tensor = preprocess_reference(u8, device)
+                out = model(tensor)
+                refs.append({
+                    "image_id": int(entry["image_id"]),
+                    "u8": u8,
+                    "depth": int(out["executed_depth"].item()),
+                    "query": int(out["executed_query"].item()),
+                    "boxes": out["pred_boxes"].cpu().numpy(),
+                    "logits": out["pred_logits"].cpu().numpy(),
+                })
+                print(f"[split] ref {len(refs)}/{len(images_meta)} "
+                      f"image_id={entry['image_id']} executed=d{out['executed_depth'].item()}_"
+                      f"q{out['executed_query'].item()}", flush=True)
+        model.set_pair_controller(None)
+
+    model.export()
+    bake_info = bake_position_encoding(model, args.resolution)
+    fold_info = fold_normalization_into_patch_conv(model)
+    metadata = {
+        "catalog_path": str(args.catalog),
+        "catalog_hash": catalog.catalog_hash,
+        "router_artifact": {"path": str(args.router_artifact),
+                            "sha256": sha256_file(args.router_artifact)},
+        "checkpoint": {"path": str(args.checkpoint), "sha256": sha256_file(args.checkpoint)},
+        "git_sha": args.git_sha or _git_sha(),
+        "pos_encoding_bake": bake_info,
+        "normalization_fold": fold_info,
+    }
+    manifest_path = export_split_edge_onnx(
+        model, policy, sorted(pair_set), args.resolution, out_dir, device,
+        routes=routes, margin_threshold=margin,
+        complexity_bypass_threshold=bypass, metadata=metadata)
+    print(f"[split] wrote {manifest_path} ({time.time() - t0:.1f}s)", flush=True)
+
+    if refs:
+        runtime = edge_runtime.SplitEdgeRuntime(manifest_path, route_names[0],
+                                                threads=args.ort_threads)
+        per_image, tier_ok = [], True
+        for ref in refs:
+            result = runtime.run(ref["u8"])
+            same_pair = (result["depth"] == ref["depth"] and result["query"] == ref["query"])
+            tier_ok &= same_pair
+            per_image.append({
+                "image_id": ref["image_id"],
+                "pair": result["pair"], "torch_pair": f"d{ref['depth']}_q{ref['query']}",
+                "tier_match": bool(same_pair),
+                "boxes_max_abs_diff": float(np.abs(result["boxes"] - ref["boxes"]).max()),
+                "logits_max_abs_diff": float(np.abs(result["logits"] - ref["logits"]).max()),
+            })
+        report = {"route": route_names[0], "tier_agreement": bool(tier_ok),
+                  "boxes_max_abs_diff": max(r["boxes_max_abs_diff"] for r in per_image),
+                  "logits_max_abs_diff": max(r["logits_max_abs_diff"] for r in per_image),
+                  "per_image": per_image}
+        write_json(out_dir / "split_consistency.json", report)
+        print(f"[split] consistency tier_agreement={report['tier_agreement']} "
+              f"boxes_maxdiff={report['boxes_max_abs_diff']:.3e} "
+              f"logits_maxdiff={report['logits_max_abs_diff']:.3e}", flush=True)
+        if not tier_ok:
+            print("[split] GATE FAILED: tier disagreement", flush=True)
+            sys.exit(2)
 
 
 if __name__ == "__main__":

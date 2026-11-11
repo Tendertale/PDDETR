@@ -541,3 +541,33 @@ def load_stage2_checkpoint(
     model.load_state_dict(state, strict=True)
     model.to(device).eval()
     return model, payload
+
+
+COMPRESSED_ENCODER_STAGES = frozenset({
+    "stage1_dense_unrecovered", "stage1_dense_recovered",
+    "stage2_dense_unrecovered", "stage2_dense_recovered",
+})
+
+
+def compressed_encoder_stage(payload: object) -> str | None:
+    """Return the compressed-encoder stage name, or None for other payloads."""
+    if isinstance(payload, Mapping):
+        stage = payload.get("stage")
+        if stage in COMPRESSED_ENCODER_STAGES:
+            return str(stage)
+    return None
+
+
+def load_compressed_encoder_checkpoint(
+    path: str,
+    model: nn.Module,
+    device: torch.device | str,
+) -> tuple[nn.Module, dict[str, object]]:
+    """Rebuild the recorded dense shapes, then strictly load a stage checkpoint."""
+    payload = torch.load(path, map_location="cpu", weights_only=False)
+    stage = compressed_encoder_stage(payload)
+    if stage is None:
+        raise ValueError("Not a compressed-encoder stage checkpoint")
+    if stage.startswith("stage1_"):
+        return load_stage1_checkpoint(path, model, device)
+    return load_stage2_checkpoint(path, model, device)

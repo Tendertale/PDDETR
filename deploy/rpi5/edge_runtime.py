@@ -112,6 +112,84 @@ def run_ortvalue(session, image_u8: np.ndarray):
     return session.run(None, {name: value})
 
 
+def select_tier(logits: np.ndarray, complexity_score,
+                margin_threshold: float, bypass_threshold) -> dict:
+    """Mirror TierPairController deterministic tier selection (batch size 1).
+
+    ``logits`` is [4] or [1,4]; ``complexity_score`` the CCM scalar (NaN/None
+    disables the bypass). Bypass forces tier 0; a confidence margin below the
+    threshold promotes the executed tier by one step, clamped to tier 3.
+    """
+    flat = np.asarray(logits, dtype=np.float64).reshape(-1)
+    if flat.shape[0] != 4:
+        raise ValueError(f"router logits must contain 4 tiers, got {flat.shape}")
+    requested = int(np.argmax(flat))
+    order = np.sort(flat)
+    margin = float(order[-1] - order[-2])
+    bypassed = False
+    if bypass_threshold is not None and complexity_score is not None:
+        score = float(np.asarray(complexity_score, dtype=np.float64).reshape(-1)[0])
+        bypassed = np.isfinite(score) and score < float(bypass_threshold)
+        if bypassed:
+            requested = 0
+    fallback = bool(margin < float(margin_threshold)) and not bypassed
+    executed = min(requested + int(fallback), 3)
+    return {"requested_tier": requested, "executed_tier": executed,
+            "fallback_used": fallback, "bypassed": bool(bypassed),
+            "confidence_margin": margin}
+
+
+class SplitEdgeRuntime:
+    """Shared-encoder + router + per-pair decoder runtime for split_edge manifests."""
+
+    def __init__(self, manifest_path, route: str, threads: int = 4,
+                 spinning: bool = True, opt_level: str = "all"):
+        import json
+
+        manifest_path = Path(manifest_path)
+        self.manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if self.manifest.get("kind") != "split_edge":
+            raise ValueError("manifest is not a split_edge export")
+        if route not in self.manifest["routes"]:
+            raise ValueError(f"route {route!r} not in manifest routes")
+        self.route = route
+        self._pair_keys = list(self.manifest["routes"][route])
+        base = manifest_path.parent
+        self.encoder = make_session(base / self.manifest["encoder"]["file"],
+                                    threads, spinning, opt_level)
+        self.router = make_session(base / self.manifest["router"]["file"],
+                                   threads, spinning, opt_level)
+        self.decoders = {
+            key: make_session(base / self.manifest["decoders"][key]["file"],
+                              threads, spinning, opt_level)
+            for key in self._pair_keys
+        }
+        self.margin_threshold = float(self.manifest["router"]["margin_threshold"])
+        self.bypass_threshold = self.manifest["router"]["complexity_bypass_threshold"]
+        self.resolution = int(self.manifest["resolution"])
+
+    def run(self, image_u8: np.ndarray) -> dict:
+        """uint8 [1, res, res, 3] -> routed decoder outputs + tier metadata."""
+        feats = run_ortvalue(self.encoder, np.ascontiguousarray(image_u8))
+        feed = {}
+        for value, inp in zip(feats, self.encoder.get_outputs()):
+            feed[inp.name] = ort.OrtValue.ortvalue_from_numpy(np.ascontiguousarray(value))
+        rlogits, score = self.router.run(
+            None, {self.router.get_inputs()[0].name: feed[self.router.get_inputs()[0].name]})
+        decision = select_tier(rlogits, score, self.margin_threshold,
+                               self.bypass_threshold)
+        key = self._pair_keys[decision["executed_tier"]]
+        session = self.decoders[key]
+        boxes, logits = session.run(
+            None, {inp.name: feed[inp.name] for inp in session.get_inputs()})
+        spec = self.manifest["decoders"][key]
+        return {"boxes": boxes, "logits": logits, "pair": key,
+                "depth": spec["depth"], "query": spec["query"],
+                "router_logits": np.asarray(rlogits)[0],
+                "complexity_score": float(np.asarray(score).reshape(-1)[0]),
+                **decision}
+
+
 def pin_thread(cores) -> bool:
     """Pin the calling thread to ``cores`` on Linux; no-op elsewhere."""
     if hasattr(os, "sched_setaffinity"):
