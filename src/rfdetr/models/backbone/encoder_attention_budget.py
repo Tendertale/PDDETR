@@ -182,6 +182,7 @@ def allocate_attention_budget(
     gamma_cfg: float,
     baseline_ms: float,
     mode: str = "objective",
+    couple_qk_v: bool = False,
 ) -> dict[str, object]:
     """Exact DP allocation of the parameter budget over per-layer (qk, v) widths.
 
@@ -222,6 +223,8 @@ def allocate_attention_budget(
         block_options = []
         for wq in widths:
             for wv in widths:
+                if couple_qk_v and wq != wv:
+                    continue
                 groups_q = (original_width - wq) // step
                 groups_v = (original_width - wv) // step
                 gain = (-lut.delta(block, "qk", wq, original_width)
@@ -275,6 +278,7 @@ def allocate_attention_budget(
         "predicted_mean_ms": predicted,
         "predicted_ratio": predicted / float(baseline_ms),
         "objective": dp[best],
+        "couple_qk_v": bool(couple_qk_v),
         "evidence": "DESIGN_PREDICTION_NOT_FINAL_MEASUREMENT",
     }
 
@@ -289,9 +293,11 @@ def uniform_allocation(
     min_width: int,
     original_width: int,
     baseline_ms: float,
+    couple_qk_v: bool = False,
 ) -> dict[str, object]:
     """Control allocation: remove groups round-robin over (layer, kind) until the
-    budget is exhausted or every width reaches ``min_width``."""
+    budget is exhausted or every width reaches ``min_width``. When ``couple_qk_v``
+    is set a layer's QK and V groups are only removed together."""
     if layers < 1:
         raise ValueError("uniform_allocation needs at least one layer")
     cost_qk = int(unit_costs["qk"]) * heads * step
@@ -304,6 +310,17 @@ def uniform_allocation(
     while progress:
         progress = False
         for block in range(layers):
+            if couple_qk_v:
+                if (qk_widths[block] - step >= min_width
+                        and v_widths[block] - step >= min_width
+                        and remaining >= cost_qk + cost_v):
+                    qk_widths[block] -= step
+                    v_widths[block] -= step
+                    remaining -= cost_qk + cost_v
+                    groups_q += 1
+                    groups_v += 1
+                    progress = True
+                continue
             if qk_widths[block] - step >= min_width and remaining >= cost_qk:
                 qk_widths[block] -= step
                 remaining -= cost_qk
@@ -324,6 +341,7 @@ def uniform_allocation(
         "budget_params": int(budget_params),
         "predicted_mean_ms": predicted,
         "predicted_ratio": predicted / float(baseline_ms),
+        "couple_qk_v": bool(couple_qk_v),
         "evidence": "DESIGN_PREDICTION_NOT_FINAL_MEASUREMENT",
     }
 
@@ -335,48 +353,74 @@ def allocation_report(lut: AttentionWidthLatencyLUT,
                       unit_costs: Mapping[str, int],
                       heads: int, step: int, min_width: int,
                       original_width: int, gamma_cfg: float,
-                      baseline_ms: float) -> dict[str, object]:
+                      baseline_ms: float,
+                      couple_qk_v: bool = False) -> dict[str, object]:
     """Main objective allocation plus the three controls."""
     common = dict(lut=lut, sens_qk=sens_qk, sens_v=sens_v, budget_params=budget_params,
                   unit_costs=unit_costs, heads=heads, step=step, min_width=min_width,
-                  original_width=original_width, gamma_cfg=gamma_cfg, baseline_ms=baseline_ms)
+                  original_width=original_width, gamma_cfg=gamma_cfg, baseline_ms=baseline_ms,
+                  couple_qk_v=couple_qk_v)
     return {
         "objective": allocate_attention_budget(**common, mode="objective"),
         "latency_only": allocate_attention_budget(**common, mode="latency_only"),
         "sensitivity_only": allocate_attention_budget(**common, mode="sensitivity_only"),
         "uniform": uniform_allocation(lut, len(sens_qk), budget_params, unit_costs,
-                                      heads, step, min_width, original_width, baseline_ms),
+                                      heads, step, min_width, original_width, baseline_ms,
+                                      couple_qk_v=couple_qk_v),
     }
 
 
-class NormalizedMultiBatchAttentionLUT:
-    """Adapter over per-batch attention LUTs for the single-LUT DP interface.
+class WeightedMultiBatchAttentionLUT:
+    """Weighted adapter over per-batch attention LUTs for the single-LUT DP interface.
 
-    ``delta`` is the batch-mean of ``delta_b / baseline_b`` (a latency-ratio
-    change) and ``predict`` returns the batch-mean ratio, so callers pass
-    ``baseline_ms=1.0``.
+    ``delta`` is ``sum_b w_b * delta_b / baseline_b`` and ``predict`` the weighted
+    mean ratio, so callers pass ``baseline_ms=1.0``. ``ratios()`` stays the
+    unweighted per-batch view used for target checking.
     """
 
-    def __init__(self, luts: Mapping[int, AttentionWidthLatencyLUT]):
+    def __init__(self, luts: Mapping[int, AttentionWidthLatencyLUT],
+                 weights: Mapping[int, float] | None = None):
         if not luts:
             raise ValueError("At least one attention LUT is required")
         self.luts = {int(b): lut for b, lut in luts.items()}
+        if weights is None:
+            weights = {b: 1.0 for b in self.luts}
+        if set(int(b) for b in weights) != set(self.luts):
+            raise ValueError("Weights must cover exactly the LUT batch keys")
+        total = 0.0
+        self.weights: dict[int, float] = {}
+        for batch in self.luts:
+            value = float(weights[batch])
+            if not math.isfinite(value) or value < 0:
+                raise ValueError("Batch weights must be finite and nonnegative")
+            self.weights[batch] = value
+            total += value
+        if total <= 0:
+            raise ValueError("Batch weights must have a positive sum")
+        self.weights = {b: value / total for b, value in self.weights.items()}
         self.baseline = {"mean_ms": 1.0, "p50_ms": 1.0}
 
     def delta(self, block: int, kind: str, width: int, original_width: int,
               statistic: str = "mean_ms") -> float:
-        return sum(lut.delta(block, kind, width, original_width, statistic) / lut.baseline[statistic]
-                   for lut in self.luts.values()) / len(self.luts)
+        return sum(self.weights[batch] * lut.delta(block, kind, width, original_width, statistic)
+                   / lut.baseline[statistic] for batch, lut in self.luts.items())
 
     def predict(self, qk_widths: Sequence[int], v_widths: Sequence[int],
                 original_qk: int, original_v: int, statistic: str = "mean_ms") -> float:
         ratios = self.ratios(qk_widths, v_widths, original_qk, original_v, statistic)
-        return sum(ratios.values()) / len(ratios)
+        return sum(self.weights[batch] * ratio for batch, ratio in ratios.items())
 
     def ratios(self, qk_widths: Sequence[int], v_widths: Sequence[int],
                original_qk: int, original_v: int, statistic: str = "mean_ms") -> dict[int, float]:
         return {batch: lut.predict(qk_widths, v_widths, original_qk, original_v, statistic)
                 / lut.baseline[statistic] for batch, lut in self.luts.items()}
+
+
+class NormalizedMultiBatchAttentionLUT(WeightedMultiBatchAttentionLUT):
+    """Equal-weight adapter: the batch-mean latency ratio over all batches."""
+
+    def __init__(self, luts: Mapping[int, AttentionWidthLatencyLUT]):
+        super().__init__(luts)
 
 
 def allocate_latency_constrained(
@@ -392,37 +436,89 @@ def allocate_latency_constrained(
     original_width: int,
     gamma_max: float = 1e3,
     iterations: int = 40,
+    couple_qk_v: bool = False,
+    weight_iterations: int = 12,
 ) -> dict[str, object]:
     """Minimum-sensitivity allocation whose per-batch LUT ratios meet the targets.
 
     Bisection on ``gamma_cfg`` of the exact objective DP: larger gamma trades
     latency gain for lower sensitivity, so the largest feasible gamma is kept.
-    Ratios are relative to each LUT baseline (the Stage 1 model). If even the
-    latency-only plan misses a target, that plan is returned as unreachable.
+    Ratios are relative to each LUT baseline (the Stage 1 model). Because the DP
+    optimizes a weighted batch mean, each solve tries several weight vectors —
+    warm start, equal weights, one-hot poles, then multiplicative-weights updates
+    that push weight onto the currently worst batch — and keeps the first plan
+    meeting every target (or the minimum worst-excess one).
     """
-    adapter = NormalizedMultiBatchAttentionLUT(luts)
-    common = dict(lut=adapter, sens_qk=sens_qk, sens_v=sens_v, budget_params=budget_params,
-                  unit_costs=unit_costs, heads=heads, step=step, min_width=min_width,
-                  original_width=original_width, baseline_ms=1.0)
+    batches = sorted(int(b) for b in luts)
+    eta = 1.0
+    base = dict(sens_qk=sens_qk, sens_v=sens_v, budget_params=budget_params,
+                unit_costs=unit_costs, heads=heads, step=step, min_width=min_width,
+                original_width=original_width, baseline_ms=1.0, couple_qk_v=couple_qk_v)
 
-    def solve(gamma_cfg: float, mode: str) -> dict[str, object]:
-        result = allocate_attention_budget(**common, gamma_cfg=gamma_cfg, mode=mode)
+    def solve(gamma_cfg: float, mode: str, weights: Mapping[int, float]) -> dict[str, object]:
+        adapter = WeightedMultiBatchAttentionLUT(luts, weights)
+        result = allocate_attention_budget(lut=adapter, gamma_cfg=gamma_cfg, mode=mode, **base)
         ratios = adapter.ratios(result["qk_widths"], result["v_widths"], original_width, original_width)
+        excess = max(ratios[b] - float(target_ratio_b[b]) for b in ratios)
         result["predicted_ratio_b"] = {str(b): r for b, r in ratios.items()}
-        result["meets_targets"] = all(ratios[b] <= float(target_ratio_b[b]) for b in ratios)
+        result["meets_targets"] = excess <= 0.0
+        result["worst_excess"] = excess
+        result["batch_weights"] = {str(b): adapter.weights[b] for b in batches}
         return result
 
-    fastest = solve(0.0, "latency_only")
+    def adaptive(gamma_cfg: float, mode: str,
+                 warm: Mapping[int, float] | None = None) -> dict[str, object]:
+        equal = {b: 1.0 / len(batches) for b in batches}
+        candidates: list[dict[int, float]] = []
+        if warm is not None:
+            warm = {int(b): float(w) for b, w in warm.items()}
+            candidates.append({b: float(warm[b]) for b in batches})
+        candidates.append(equal)
+        candidates.extend({b: 1.0 if b == pole else 0.0 for b in batches} for pole in batches)
+        best: dict[str, object] | None = None
+        last_ratios: dict[str, float] | None = None
+        seen: set[tuple[float, ...]] = set()
+
+        def attempt(weights: Mapping[int, float]) -> bool:
+            nonlocal best, last_ratios
+            key = tuple(round(float(weights[b]), 9) for b in batches)
+            if key in seen:
+                return False
+            seen.add(key)
+            result = solve(gamma_cfg, mode, weights)
+            last_ratios = result["predicted_ratio_b"]
+            if best is None or result["worst_excess"] < best["worst_excess"]:
+                best = result
+            return bool(result["meets_targets"])
+
+        for weights in candidates:
+            if attempt(weights):
+                return best
+        current = dict(equal)
+        for _ in range(int(weight_iterations)):
+            ratios = last_ratios or best["predicted_ratio_b"]
+            excess_b = {b: max(float(ratios[str(b)]) - float(target_ratio_b[b]), 0.0)
+                        for b in batches}
+            max_excess = max(excess_b.values())
+            updated = {b: current[b] * math.exp(eta * excess_b[b] / max(max_excess, 1e-12))
+                       for b in batches}
+            total = sum(updated.values())
+            current = {b: value / total for b, value in updated.items()}
+            if attempt(current):
+                return best
+        return best
+
+    fastest = adaptive(0.0, "latency_only")
     if not fastest["meets_targets"]:
         fastest.update({"mode": "latency_constrained", "status": "TARGET_UNREACHABLE",
                         "target_ratio_b": {str(b): float(v) for b, v in target_ratio_b.items()}})
         return fastest
-    best = solve(float(gamma_max), "objective")
+    best = adaptive(float(gamma_max), "objective", warm=fastest["batch_weights"])
     if not best["meets_targets"]:
         low, high, best = 0.0, float(gamma_max), fastest
         for _ in range(int(iterations)):
             mid = (low + high) / 2
-            candidate = solve(mid, "objective")
+            candidate = adaptive(mid, "objective", warm=best["batch_weights"])
             if candidate["meets_targets"]:
                 low, best = mid, candidate
             else:

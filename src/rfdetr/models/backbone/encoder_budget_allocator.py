@@ -114,9 +114,12 @@ def plan_pipeline_budget(lut: MultiBatchLUT, target_ratio: float, param_cap_rati
     """Feasibility and two-stage split of the compression budget.
 
     Joint exact DP over per-layer MLP widths and per-layer (QK, V) widths with a
-    parameter-bucket state. The additive objective is the sum over batch sizes
-    of the predicted latency ratio; ``max_ratio`` over batches is re-checked on
-    every reconstructed plan. Returns the lowest-``max_ratio`` plan within the
+    parameter-bucket state. The DP objective is the weighted sum over batch sizes
+    of the predicted latency-ratio delta; because a mean-optimal plan can be
+    lopsided when batches conflict, several weight vectors are tried (equal,
+    one-hot poles, multiplicative-weights updates that push weight onto the
+    currently worst batch). ``max_ratio`` over batches is re-checked on every
+    reconstructed plan. Returns the lowest-``max_ratio`` plan within the
     parameter cap (feasibility) and the cheapest plan meeting ``target_ratio``
     (split). The MLP part of the split defines the Stage 1 quota.
     """
@@ -131,16 +134,16 @@ def plan_pipeline_budget(lut: MultiBatchLUT, target_ratio: float, param_cap_rati
     t0 = lut.t0
     batches = lut.batches
 
-    def normalized(values: Mapping[int, float]) -> float:
-        return sum(values[b] / t0[b] for b in batches)
+    def normalized(values: Mapping[int, float], weights: Mapping[int, float]) -> float:
+        return sum(weights[b] * values[b] / t0[b] for b in batches)
 
-    layer_options: list[list[tuple[int, float, tuple]]] = []
+    layer_options: list[list[tuple[int, Mapping[int, float], tuple]]] = []
     for block in range(lut.layers):
         options = []
         for width in mlp_grid:
             params = (lut.original_mlp_width - width) * int(mlp_channel_cost)
-            value = normalized({b: lut.mlp_delta(b, block, width) for b in batches})
-            options.append((params, value, ("mlp", block, width)))
+            deltas = {b: lut.mlp_delta(b, block, width) for b in batches}
+            options.append((params, deltas, ("mlp", block, width)))
         layer_options.append(options)
     for block in range(lut.layers):
         options = []
@@ -148,31 +151,35 @@ def plan_pipeline_budget(lut: MultiBatchLUT, target_ratio: float, param_cap_rati
             for wv in attn_grid:
                 params = ((lut.original_attn_width - wq) * heads * int(attn_unit_costs["qk"])
                           + (lut.original_attn_width - wv) * heads * int(attn_unit_costs["v"]))
-                value = normalized({b: lut.attn_delta(b, block, "qk", wq)
-                                    + lut.attn_delta(b, block, "v", wv) for b in batches})
-                options.append((params, value, ("attn", block, wq, wv)))
+                deltas = {b: lut.attn_delta(b, block, "qk", wq)
+                          + lut.attn_delta(b, block, "v", wv) for b in batches}
+                options.append((params, deltas, ("attn", block, wq, wv)))
         layer_options.append(options)
 
     infinity = math.inf
-    dp = np.full(buckets + 1, infinity)
-    dp[0] = 0.0
-    choices: list[np.ndarray] = []
-    for options in layer_options:
-        new = np.full(buckets + 1, infinity)
-        choice = np.full(buckets + 1, -1, dtype=np.int32)
-        for index, (params, value, _tag) in enumerate(options):
-            shift = math.ceil(params / bucket_parameters)
-            if shift > buckets:
-                continue
-            candidate = np.full(buckets + 1, infinity)
-            candidate[shift:] = dp[:buckets + 1 - shift] + value
-            better = candidate < new
-            new[better] = candidate[better]
-            choice[better] = index
-        dp = new
-        choices.append(choice)
 
-    def reconstruct(bucket: int) -> dict[str, object]:
+    def run_dp(weights: Mapping[int, float]) -> tuple[np.ndarray, list[np.ndarray]]:
+        dp = np.full(buckets + 1, infinity)
+        dp[0] = 0.0
+        choices: list[np.ndarray] = []
+        for options in layer_options:
+            new = np.full(buckets + 1, infinity)
+            choice = np.full(buckets + 1, -1, dtype=np.int32)
+            for index, (params, deltas, _tag) in enumerate(options):
+                value = normalized(deltas, weights)
+                shift = math.ceil(params / bucket_parameters)
+                if shift > buckets:
+                    continue
+                candidate = np.full(buckets + 1, infinity)
+                candidate[shift:] = dp[:buckets + 1 - shift] + value
+                better = candidate < new
+                new[better] = candidate[better]
+                choice[better] = index
+            dp = new
+            choices.append(choice)
+        return dp, choices
+
+    def reconstruct(bucket: int, choices: list[np.ndarray]) -> dict[str, object]:
         mlp_widths = [lut.original_mlp_width] * lut.layers
         qk = [lut.original_attn_width] * lut.layers
         v = [lut.original_attn_width] * lut.layers
@@ -195,21 +202,64 @@ def plan_pipeline_budget(lut: MultiBatchLUT, target_ratio: float, param_cap_rati
                 "max_ratio": max(ratios.values()),
                 "stage1_ratios_b": {str(b): r for b, r in stage1_ratios.items()}}
 
-    reachable = [b for b in range(buckets + 1) if dp[b] < infinity]
-    best_bucket = min(reachable, key=lambda b: dp[b])
-    floor_plan = reconstruct(best_bucket)
-    feasible = floor_plan["max_ratio"] <= target_ratio
-    split_plan = None
-    if feasible:
+    floor_plan: dict[str, object] | None = None
+    split_plan: dict[str, object] | None = None
+    seen_weights: set[tuple[float, ...]] = set()
+    last_floor: dict[str, object] | None = None
+    eta = 1.0
+
+    def evaluate(weights: Mapping[int, float]) -> None:
+        nonlocal floor_plan, split_plan, last_floor
+        total = sum(float(weights[b]) for b in batches)
+        normalized_weights = {b: float(weights[b]) / total for b in batches}
+        key = tuple(round(normalized_weights[b], 9) for b in batches)
+        if key in seen_weights:
+            return
+        seen_weights.add(key)
+        dp, choices = run_dp(normalized_weights)
+        reachable = [b for b in range(buckets + 1) if dp[b] < infinity]
+        if not reachable:
+            return
+        floor = reconstruct(min(reachable, key=lambda b: dp[b]), choices)
+        floor["batch_weights"] = {str(b): normalized_weights[b] for b in batches}
+        last_floor = floor
+        if floor_plan is None or floor["max_ratio"] < floor_plan["max_ratio"]:
+            floor_plan = floor
         running = infinity
         for bucket in reachable:
             if dp[bucket] >= running:
                 continue
             running = dp[bucket]
-            plan = reconstruct(bucket)
+            plan = reconstruct(bucket, choices)
             if plan["max_ratio"] <= target_ratio:
-                split_plan = plan
+                plan["batch_weights"] = {str(b): normalized_weights[b] for b in batches}
+                used = int(plan["parameters"]["mlp"]) + int(plan["parameters"]["attn"])
+                if (split_plan is None
+                        or used < int(split_plan["parameters"]["mlp"]) + int(split_plan["parameters"]["attn"])
+                        or (used == int(split_plan["parameters"]["mlp"]) + int(split_plan["parameters"]["attn"])
+                            and plan["max_ratio"] < split_plan["max_ratio"])):
+                    split_plan = plan
                 break
+
+    evaluate({b: 1.0 for b in batches})
+    mw_floor = last_floor
+    for pole in batches:
+        evaluate({b: 1.0 if b == pole else 0.0 for b in batches})
+    moving = {b: 1.0 for b in batches}
+    for _ in range(8):
+        if mw_floor is None:
+            break
+        ratios = {int(b): float(r) for b, r in mw_floor["ratios_b"].items()}
+        worst = max(ratios.values())
+        if worst <= 0:
+            break
+        moving = {b: moving[b] * math.exp(eta * (ratios[b] - worst) / worst) for b in batches}
+        evaluate(moving)
+        mw_floor = last_floor
+
+    if floor_plan is None:
+        raise ValueError("No pipeline budget allocation fits the parameter cap")
+    feasible = floor_plan["max_ratio"] <= target_ratio
     # Latency is the primary objective: the executed split is the lowest-latency
     # plan within the parameter cap (floor plan). The cheapest plan that just meets
     # the target (split plan) is reported for reference only.
@@ -218,7 +268,7 @@ def plan_pipeline_budget(lut: MultiBatchLUT, target_ratio: float, param_cap_rati
     return {
         "evidence": "DESIGN_PREDICTION_NOT_FINAL_MEASUREMENT",
         "target_latency_ratio": float(target_ratio),
-        "objective": "max_over_batches (DP on the sum of per-batch ratios, max re-checked)",
+        "objective": "max_over_batches (DP on weighted per-batch ratio sums over several weight vectors, max re-checked)",
         "batches": batches,
         "t0_ms_b": {str(b): t0[b] for b in batches},
         "param_cap_ratio": float(param_cap_ratio),

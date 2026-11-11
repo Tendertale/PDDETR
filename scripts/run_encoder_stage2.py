@@ -25,8 +25,8 @@ import torch
 from rfdetr.models.backbone.encoder_attention_budget import (
     AttentionWidthLatencyLUT,
     NormalizedMultiBatchAttentionLUT,
+    allocate_attention_budget,
     allocate_latency_constrained,
-    allocation_report,
     uniform_allocation,
     attention_mac_reduction_estimate,
     attention_unit_costs,
@@ -167,6 +167,7 @@ def _validate_stage2_config(config: Mapping[str, Any], action: str) -> None:
                 or int(allocation["min_qk_width"]) != int(allocation["min_v_width"])
                 or (64 - int(allocation["min_qk_width"])) % int(allocation["group_channels_per_head"])):
             raise ValueError("Pipeline v2 allocation uses pipeline_rebudget, latency_constrained and one exact min width")
+        _validate_allocation_extras(allocation)
         return
     if action in {"profile-attn-lut", "__attn-lut-worker"}:
         _require(config, ["attention_lut_path", "lut_profile_attention.batch_size",
@@ -178,9 +179,10 @@ def _validate_stage2_config(config: Mapping[str, Any], action: str) -> None:
                           "lut_profile_attention.save_raw_samples",
                           "lut_profile_attention.seed"])
         profile = config["lut_profile_attention"]
-        if (int(profile["batch_size"]) != 16 or int(profile["width_start"]) != 64
+        if (type(profile["batch_size"]) is not int or profile["batch_size"] < 1
+                or int(profile["width_start"]) != 64
                 or int(profile["width_end"]) != 16 or int(profile["width_step"]) != 4):
-            raise ValueError("Stage 2 attention LUT is fixed to batch 16, widths 64..16 step 4")
+            raise ValueError("Stage 2 attention LUT requires a positive batch size, widths 64..16 step 4")
         if (type(profile["rounds"]) is not int or profile["rounds"] < 2
                 or type(profile["warmup_per_point"]) is not int or profile["warmup_per_point"] < 0
                 or type(profile["measurements_per_point"]) is not int
@@ -244,6 +246,7 @@ def _validate_stage2_config(config: Mapping[str, Any], action: str) -> None:
         if allocation["plan_choice"] not in {"objective", "latency_only",
                                              "sensitivity_only", "uniform"}:
             raise ValueError("allocation.plan_choice is not a known allocation mode")
+        _validate_allocation_extras(allocation)
         return
 
     if action == "densify":
@@ -329,6 +332,25 @@ def _validate_stage2_config(config: Mapping[str, Any], action: str) -> None:
         if (not isinstance(epochs, list) or not epochs
                 or any(type(k) is not int or k < 1 for k in epochs)):
             raise ValueError("evaluation.epoch_checkpoints must be a nonempty list of positive epoch numbers")
+
+
+def _validate_allocation_extras(allocation: Mapping[str, Any]) -> None:
+    """Optional allocate-time flags shared by v1 and v2 validation."""
+    if "couple_qk_v" in allocation and type(allocation["couple_qk_v"]) is not bool:
+        raise ValueError("allocation.couple_qk_v must be a boolean")
+    gate = allocation.get("latency_gate")
+    if gate is not None:
+        if not isinstance(gate, Mapping) or type(gate.get("enabled")) is not bool:
+            raise ValueError("allocation.latency_gate must be an object with a boolean 'enabled'")
+        if "batch_sizes" in gate:
+            sizes = gate["batch_sizes"]
+            if (not isinstance(sizes, list) or not sizes
+                    or any(type(b) is not int or b < 1 for b in sizes)):
+                raise ValueError("latency_gate.batch_sizes must be a nonempty list of positive integers")
+        if ("warmup" in gate and (type(gate["warmup"]) is not int or gate["warmup"] < 0)
+                or "measurements" in gate
+                and (type(gate["measurements"]) is not int or gate["measurements"] < 1)):
+            raise ValueError("latency_gate warmup/measurements must be nonnegative/positive integers")
 
 
 def _load_stage1_start(config: Mapping[str, Any], device: torch.device):
@@ -864,6 +886,103 @@ def _allocation_macs(backbone: torch.nn.Module, config: Mapping[str, Any],
         backbone, (resolution, resolution), plan_result["qk_widths"], plan_result["v_widths"])
 
 
+@torch.no_grad()
+def verify_stage2_candidate_latency(
+    stage1_backbone: torch.nn.Module,
+    qk_widths: Sequence[int],
+    v_widths: Sequence[int],
+    batch_sizes: Sequence[int],
+    device: torch.device,
+    resolution: int,
+    warmup: int,
+    measurements: int,
+    seed: int,
+) -> dict[str, Any]:
+    """Measured gate: time the structural Stage 2 candidate vs the Stage 1 backbone.
+
+    Latency does not depend on which channels are kept, so the candidate keeps the
+    first ``w`` channels per head. Returns per-batch measured means and whether the
+    candidate is faster at every batch size. An all-original-widths plan is
+    trivially not faster and is not timed.
+    """
+    layers = stage1_backbone.encoder.layer
+    heads = int(layers[0].attention.attention.num_attention_heads)
+    original_qk = int(layers[0].attention.attention.qk_head_size)
+    original_v = int(layers[0].attention.attention.value_head_size)
+    qk_widths, v_widths = [int(w) for w in qk_widths], [int(w) for w in v_widths]
+    if len(qk_widths) != len(layers) or len(v_widths) != len(layers):
+        raise ValueError("Candidate widths must cover every encoder block")
+    plan = {
+        block: {kind: [list(range(width))] * heads
+                for kind, width, original in (("qk", wq, original_qk), ("v", wv, original_v))
+                if width < original}
+        for block, (wq, wv) in enumerate(zip(qk_widths, v_widths))
+    }
+    plan = {block: spec for block, spec in plan.items() if spec}
+    if not plan:
+        return {"batches": {}, "faster_all": False, "evidence": "MEASURED",
+                "note": "all widths original; candidate equals the Stage 1 structure"}
+    candidate = copy.deepcopy(stage1_backbone)
+    prune_encoder(candidate, plan)
+    candidate.to(device).eval()
+
+    def _mean_ms(module: torch.nn.Module, tensor: torch.Tensor) -> float:
+        for _ in range(int(warmup)):
+            module(tensor)
+        _sync(device)
+        samples = []
+        for _ in range(int(measurements)):
+            _sync(device)
+            started = time.perf_counter()
+            module(tensor)
+            _sync(device)
+            samples.append((time.perf_counter() - started) * 1000.0)
+        return statistics.mean(samples)
+
+    batches: dict[str, dict[str, float]] = {}
+    for index, batch in enumerate(int(b) for b in batch_sizes):
+        tensor = torch.randn(
+            (batch, 3, int(resolution), int(resolution)),
+            generator=torch.Generator().manual_seed(int(seed) + index),
+            dtype=torch.float32).to(device)
+        stage1_ms = _mean_ms(stage1_backbone, tensor)
+        candidate_ms = _mean_ms(candidate, tensor)
+        batches[str(batch)] = {"stage1_ms": stage1_ms, "candidate_ms": candidate_ms,
+                               "ratio": candidate_ms / stage1_ms}
+    del candidate
+    return {"batches": batches, "evidence": "MEASURED",
+            "faster_all": all(row["candidate_ms"] < row["stage1_ms"] for row in batches.values())}
+
+
+def _apply_latency_gate(
+    *,
+    choice: str,
+    report_all: dict[str, dict[str, object]],
+    coupled: bool,
+    measure: Any,
+    recouple: Any,
+    stage1_fallback: Any,
+) -> tuple[str, dict[str, dict[str, object]], list[dict[str, object]]]:
+    """Measured-latency gate decision: PASS, re-run coupled, or Stage 1 fallback."""
+    attempts: list[dict[str, object]] = []
+    first = measure(report_all[choice])
+    attempts.append({"label": choice, **first})
+    if first["faster_all"]:
+        return "PASS", report_all, attempts
+    if not coupled:
+        coupled_result = recouple()
+        if coupled_result is not None:
+            second = measure(coupled_result)
+            attempts.append({"label": f"{choice}_coupled", **second})
+            if second["faster_all"]:
+                report_all[f"{choice}_pre_gate"] = report_all[choice]
+                report_all[choice] = coupled_result
+                return "FALLBACK_COUPLED", report_all, attempts
+    report_all[f"{choice}_pre_gate"] = report_all[choice]
+    report_all[choice] = stage1_fallback()
+    return "FALLBACK_STAGE1", report_all, attempts
+
+
 def allocate(config: Mapping[str, Any]) -> Path:
     _validate_stage2_config(config, "allocate")
     output = Path(config["output_dir"])
@@ -928,24 +1047,85 @@ def allocate(config: Mapping[str, Any]) -> Path:
     sens_v = [option_sensitivity(row["v_order"], torch.tensor(row["taylor_v"]), grid)
               for row in layers]
     unit_costs = attention_unit_costs(backbone)
+    couple = bool(allocation_cfg.get("couple_qk_v", False))
+    layer_count = len(sens_qk)
     if v2:
         targets = {int(b): float(r) for b, r in rebudget["target_vs_stage1_b"].items()}
         print(f"[stage2/allocate] latency_constrained targets vs Stage 1: {targets}; "
               f"parameter budget {budget_params}", flush=True)
-        report_all = {
-            "latency_constrained": allocate_latency_constrained(
-                luts, targets, sens_qk, sens_v, budget_params, unit_costs, heads, step,
-                min_width, original),
-            "uniform": uniform_allocation(NormalizedMultiBatchAttentionLUT(luts), len(sens_qk),
+
+        def run_choice(name: str, coupled: bool) -> dict[str, object]:
+            if name == "uniform":
+                return uniform_allocation(NormalizedMultiBatchAttentionLUT(luts), layer_count,
                                           budget_params, unit_costs, heads, step, min_width,
-                                          original, 1.0),
+                                          original, 1.0, couple_qk_v=coupled)
+            return allocate_latency_constrained(
+                luts, targets, sens_qk, sens_v, budget_params, unit_costs, heads, step,
+                min_width, original, couple_qk_v=coupled)
+
+        report_all = {
+            "latency_constrained": run_choice("latency_constrained", couple),
+            "uniform": run_choice("uniform", couple),
         }
     else:
-        report_all = allocation_report(
-            lut, sens_qk, sens_v, budget_params, unit_costs, heads, step, min_width,
-            original, float(allocation_cfg["gamma"]), lut.baseline["mean_ms"])
+        def run_choice(name: str, coupled: bool) -> dict[str, object]:
+            if name == "uniform":
+                return uniform_allocation(lut, layer_count, budget_params, unit_costs, heads,
+                                          step, min_width, original, lut.baseline["mean_ms"],
+                                          couple_qk_v=coupled)
+            return allocate_attention_budget(
+                lut, sens_qk, sens_v, budget_params, unit_costs, heads, step, min_width,
+                original, float(allocation_cfg["gamma"]), lut.baseline["mean_ms"],
+                mode=name, couple_qk_v=coupled)
+
+        report_all = {name: run_choice(name, couple) for name in
+                      ("objective", "latency_only", "sensitivity_only", "uniform")}
     choice = str(allocation_cfg["plan_choice"])
     chosen = report_all[choice]
+    gate_cfg = allocation_cfg.get("latency_gate")
+    gate_record = None
+    if gate_cfg is not None and gate_cfg.get("enabled"):
+        gate_batches = (
+            [int(b) for b in gate_cfg["batch_sizes"]] if gate_cfg.get("batch_sizes")
+            else ([int(b) for b in config["latency_context"]["batch_sizes"]] if v2
+                  else [int(config["lut_profile_attention"]["batch_size"])]))
+        gate_warmup = int(gate_cfg.get("warmup", 10))
+        gate_measurements = int(gate_cfg.get("measurements", 30))
+
+        def _measure(result: Mapping[str, Any]) -> dict[str, Any]:
+            return verify_stage2_candidate_latency(
+                backbone, result["qk_widths"], result["v_widths"], gate_batches,
+                device, int(config["model"]["resolution"]), gate_warmup,
+                gate_measurements, int(config["seed"]))
+
+        def _stage1_fallback() -> dict[str, object]:
+            adapter = NormalizedMultiBatchAttentionLUT(luts) if v2 else lut
+            result: dict[str, object] = {
+                "mode": f"{choice}_stage1_fallback",
+                "qk_widths": [original] * layer_count,
+                "v_widths": [original] * layer_count,
+                "groups": {"qk": 0, "v": 0},
+                "parameters_used": 0,
+                "budget_params": int(budget_params),
+                "predicted_mean_ms": adapter.predict(
+                    [original] * layer_count, [original] * layer_count, original, original),
+                "predicted_ratio": 1.0,
+                "couple_qk_v": couple,
+                "evidence": "DESIGN_PREDICTION_NOT_FINAL_MEASUREMENT",
+            }
+            if v2:
+                result["predicted_ratio_b"] = {str(b): 1.0 for b in luts}
+                result["meets_targets"] = True
+            return result
+
+        gate_status, report_all, gate_attempts = _apply_latency_gate(
+            choice=choice, report_all=report_all, coupled=couple,
+            measure=_measure, recouple=lambda: run_choice(choice, True),
+            stage1_fallback=_stage1_fallback)
+        chosen = report_all[choice]
+        gate_record = {"status": gate_status, "attempts": gate_attempts,
+                       "config": dict(gate_cfg)}
+        print(f"[stage2/allocate] latency_gate status={gate_status}", flush=True)
     qk_orders = [row["qk_order"] for row in layers]
     v_orders = [row["v_order"] for row in layers]
     plans = {}
@@ -973,6 +1153,8 @@ def allocate(config: Mapping[str, Any]) -> Path:
         "mac_estimates": macs,
         "evidence_type": "DESIGN_PREDICTION_NOT_FINAL_MEASUREMENT",
     }
+    if gate_record is not None:
+        record["latency_gate"] = gate_record
     if rebudget is not None:
         record["rebudget"] = rebudget
         record["predicted_ratio_vs_stage1_b"] = chosen.get("predicted_ratio_b")

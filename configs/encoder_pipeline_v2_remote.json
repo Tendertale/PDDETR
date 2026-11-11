@@ -160,7 +160,9 @@
     "gamma": 1.0,
     "group_channels_per_head": 4,
     "min_qk_width": 32,
-    "min_v_width": 32
+    "min_v_width": 32,
+    "couple_qk_v": false,
+    "latency_gate": {"enabled": true, "warmup": 5, "measurements": 20}
   },
   "stage2_densify": {
     "qk_scale_policy": "preserve_original_temperature",
