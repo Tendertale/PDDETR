@@ -34,20 +34,19 @@ def _move_targets_to_device(targets: list[dict[str, Any]], device: torch.device)
     ]
 
 
-def _build_ccm_dataloader(
-    *,
-    dataset_dir: str,
+def _build_feature_wrapper(
     model_size: str,
-    image_set: str,
-    batch_size: int,
-    num_workers: int,
     device: str,
     pretrain_weights: str,
+    backbone_modules_pth: str,
 ):
-    """构建 COCO 数据加载器与只用于特征提取的冻结检测器包装器。"""
+    """构建检测器包装器并严格加载所选压缩 Encoder 检查点。
+
+    CCM 预训练必须在 TierPPO 实际看到的特征上进行：base 检测器加压缩 backbone
+    工件，与标定、评估和部署共用同一装配方式。
+    """
     from RLUpdate.src.modeling import build_model_wrapper
-    from rfdetr.datasets import build_dataset
-    from rfdetr.util import misc as utils
+    from RLUpdate.src.trained_modules import load_dynamic_backbone_modules
 
     wrapper = build_model_wrapper(
         model_size,
@@ -55,6 +54,28 @@ def _build_ccm_dataloader(
         pretrain_weights=pretrain_weights,
         device=device,
     )
+    load_dynamic_backbone_modules(
+        wrapper,
+        backbone_modules_pth,
+        base_detector_pth=pretrain_weights,
+        expected_model_size=model_size,
+    )
+    return wrapper
+
+
+def _build_ccm_dataloader(
+    *,
+    dataset_dir: str,
+    image_set: str,
+    batch_size: int,
+    num_workers: int,
+    device: str,
+    wrapper,
+):
+    """在已装配的检测器包装器上构建 COCO 数据加载器。"""
+    from rfdetr.datasets import build_dataset
+    from rfdetr.util import misc as utils
+
     model_args = wrapper.model.args
     model_args.dataset_file = "coco"
     model_args.dataset_dir = str(dataset_dir)
@@ -73,7 +94,7 @@ def _build_ccm_dataloader(
         collate_fn=utils.collate_fn,
         num_workers=int(num_workers),
     )
-    return loader, wrapper
+    return loader
 
 
 def _extract_ccm_features(
@@ -81,34 +102,39 @@ def _extract_ccm_features(
     samples,
     targets: list[dict[str, Any]],
     device: torch.device,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """提取与 LWDETR 路由接缝一致的 complexity memory。
+    *,
+    complexity_input_source: str,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
+    """提取与 LWDETR 路由接缝一致的 complexity 输入。
 
     预训练必须复用真实运行时输入格式，否则 CCM 在离线训练得到的表征会与 TierPPO
-    或部署时看到的 Encoder 特征发生分布错位。
+    或部署时看到的 Encoder 特征发生分布错位：flatten_token 消费最高层特征的
+    token 视图，projector_p4 直接消费最高层 P4 特征图。
     """
-    from rfdetr.models.transformer import flatten_multi_level_features
-
     model = wrapper.model.model
     model.eval()
     with torch.no_grad():
         features, _ = model.backbone(samples)
-        srcs = []
-        masks = []
-        for feature in features:
-            src, mask = feature.decompose()
-            srcs.append(src)
-            masks.append(mask)
-        complexity_memory, _, _, complexity_spatial_shapes = flatten_multi_level_features(srcs, masks=masks)
-        complexity_token_count = int(complexity_spatial_shapes[0].prod().item())
-        complexity_memory = complexity_memory[:, :complexity_token_count, :].detach()
-        complexity_spatial_shapes = complexity_spatial_shapes[:1].detach()
+        top_feature = features[0].decompose()[0].detach()
+        if complexity_input_source == "projector_p4":
+            complexity_input = top_feature
+            complexity_spatial_shapes = None
+        else:
+            height, width = int(top_feature.shape[-2]), int(top_feature.shape[-1])
+            complexity_input = top_feature.flatten(2).transpose(1, 2)
+            complexity_spatial_shapes = torch.tensor([[height, width]], dtype=torch.long)
 
     complexity_target = compute_image_complexity_from_targets(targets).to(device)
-    return complexity_memory, complexity_spatial_shapes, complexity_target
+    return complexity_input, complexity_spatial_shapes, complexity_target
 
 
-def _build_ccm(model_size: str, device: torch.device, *, ccm_variant: str = "baseline") -> nn.Module:
+def _build_ccm(
+    model_size: str,
+    device: torch.device,
+    *,
+    ccm_variant: str = "baseline",
+    hidden_channels: int | None = None,
+) -> nn.Module:
     """以所选 RF-DETR 的隐藏维度构建 CCM，确保输入通道严格匹配。"""
     from RLUpdate.policy.ccm_factory import build_existing_ccm
     from RLUpdate.src.modeling import get_model_spec
@@ -117,7 +143,7 @@ def _build_ccm(model_size: str, device: torch.device, *, ccm_variant: str = "bas
     ccm = build_existing_ccm(
         feature_dim=detector_hidden_dim,
         variant=ccm_variant,
-        hidden_channels=None,
+        hidden_channels=hidden_channels,
         use_ccm=True,
     )
     if ccm is None:
@@ -127,8 +153,8 @@ def _build_ccm(model_size: str, device: torch.device, *, ccm_variant: str = "bas
 
 def _compute_pretrain_losses(
     ccm: nn.Module,
-    complexity_memory: torch.Tensor,
-    complexity_spatial_shapes: torch.Tensor,
+    complexity_input: torch.Tensor,
+    complexity_spatial_shapes: torch.Tensor | None,
     targets: list[dict[str, Any]],
     complexity_target: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -137,7 +163,7 @@ def _compute_pretrain_losses(
     对 ES-MoE CCM：forward(targets=None) 仍会在 train 态写入 MoE aux，
     此处把它并入 aux_loss，使负载均衡与 z-loss 参与预训练。
     """
-    ccm_output = ccm(complexity_memory, spatial_shapes=complexity_spatial_shapes, targets=None)
+    ccm_output = ccm(complexity_input, spatial_shapes=complexity_spatial_shapes, targets=None)
     embedding = ccm_output.embedding
 
     if hasattr(ccm, "_compute_aux_targets"):
@@ -174,6 +200,7 @@ def _train_ccm_epoch(
     optimizer: torch.optim.Optimizer,
     device: torch.device,
     *,
+    complexity_input_source: str,
     max_batches: int | None = None,
     reporter: BatchProgressReporter | None = None,
 ) -> dict[str, float]:
@@ -188,15 +215,16 @@ def _train_ccm_epoch(
         batch_started_at, data_time = reporter.begin_batch() if reporter else (0.0, 0.0)
         samples = samples.to(device)
         moved_targets = _move_targets_to_device(targets, device)
-        complexity_memory, complexity_spatial_shapes, complexity_target = _extract_ccm_features(
+        complexity_input, complexity_spatial_shapes, complexity_target = _extract_ccm_features(
             wrapper,
             samples,
             moved_targets,
             device,
+            complexity_input_source=complexity_input_source,
         )
         aux_loss, complexity_loss = _compute_pretrain_losses(
             ccm,
-            complexity_memory,
+            complexity_input,
             complexity_spatial_shapes,
             moved_targets,
             complexity_target,
@@ -237,6 +265,7 @@ def _validate_ccm(
     loader: DataLoader,
     device: torch.device,
     *,
+    complexity_input_source: str,
     max_batches: int,
     reporter: BatchProgressReporter | None = None,
 ) -> dict[str, float]:
@@ -250,15 +279,16 @@ def _validate_ccm(
         batch_started_at, data_time = reporter.begin_batch() if reporter else (0.0, 0.0)
         samples = samples.to(device)
         moved_targets = _move_targets_to_device(targets, device)
-        complexity_memory, complexity_spatial_shapes, complexity_target = _extract_ccm_features(
+        complexity_input, complexity_spatial_shapes, complexity_target = _extract_ccm_features(
             wrapper,
             samples,
             moved_targets,
             device,
+            complexity_input_source=complexity_input_source,
         )
         aux_loss, complexity_loss = _compute_pretrain_losses(
             ccm,
-            complexity_memory,
+            complexity_input,
             complexity_spatial_shapes,
             moved_targets,
             complexity_target,
@@ -286,14 +316,32 @@ def _validate_ccm(
 def _checkpoint_payload(
     *,
     ccm: nn.Module,
-    model_size: str,
+    config: "TrainConfig",
     epoch: int,
     train_metrics: dict[str, float],
     val_metrics: dict[str, float] | None = None,
 ) -> dict[str, Any]:
+    """补齐严格加载所需的身份字段：类型、版本、CCM 配置与检测器/压缩权重身份。"""
+    from pathlib import Path
+
+    from RLUpdate.catalog.provenance import sha256_file
+    from RLUpdate.src.trained_modules import CCM_ARTIFACT_TYPE
+
+    tier = config.tier_ppo
     payload: dict[str, Any] = {
+        "artifact_type": CCM_ARTIFACT_TYPE,
+        "schema_version": 1,
         "complexity_module": ccm.state_dict(),
-        "model_size": model_size,
+        "model_size": config.model.size,
+        "ccm_variant": str(tier.ccm_variant),
+        "ccm_hidden_channels": tier.ccm_hidden_channels,
+        "complexity_input_source": str(tier.complexity_input_source),
+        "base_detector_sha256": sha256_file(
+            Path(config.model.base_detector_pth).expanduser().resolve()
+        ),
+        "backbone_modules_path": str(
+            Path(config.model.backbone_modules_pth).expanduser().resolve()
+        ),
         "epoch": int(epoch),
         "train_metrics": train_metrics,
     }
@@ -308,31 +356,46 @@ def run_ccm_pretrain(config: "TrainConfig") -> dict[str, Any]:
     此入口故意不生成或修改 ActionCatalog；Catalog 是设备标定产物，CCM 预训练只为
     之后的图像复杂度路由提供初始化。
     """
+    if config.model.backbone_modules_pth is None:
+        raise ValueError(
+            "ccm_pretrain requires model.backbone_modules_pth: the CCM must be "
+            "trained on the same compressed Encoder features that TierPPO sees"
+        )
+    torch.manual_seed(int(config.runtime.seed))
     device = torch.device(config.runtime.device)
     ccm_cfg = config.ccm_pretrain
     output_dir = log_dir(config)
 
-    train_loader, wrapper = _build_ccm_dataloader(
+    wrapper = _build_feature_wrapper(
+        config.model.size,
+        str(device),
+        config.model.base_detector_pth,
+        config.model.backbone_modules_pth,
+    )
+    train_loader = _build_ccm_dataloader(
         dataset_dir=str(config.dataset.dir),
-        model_size=config.model.size,
         image_set="train",
         batch_size=ccm_cfg.batch_size,
         num_workers=config.runtime.num_workers,
         device=str(device),
-        pretrain_weights=config.model.base_detector_pth,
+        wrapper=wrapper,
     )
-    val_loader, _ = _build_ccm_dataloader(
+    val_loader = _build_ccm_dataloader(
         dataset_dir=str(config.dataset.dir),
-        model_size=config.model.size,
         image_set="val",
         batch_size=ccm_cfg.batch_size,
         num_workers=config.runtime.num_workers,
         device=str(device),
-        pretrain_weights=config.model.base_detector_pth,
+        wrapper=wrapper,
     )
 
     ccm_variant = getattr(config.tier_ppo, "ccm_variant", "baseline")
-    ccm = _build_ccm(config.model.size, device, ccm_variant=str(ccm_variant))
+    ccm = _build_ccm(
+        config.model.size,
+        device,
+        ccm_variant=str(ccm_variant),
+        hidden_channels=config.tier_ppo.ccm_hidden_channels,
+    )
     optimizer = torch.optim.AdamW(
         ccm.parameters(),
         lr=float(ccm_cfg.learning_rate),
@@ -343,6 +406,7 @@ def run_ccm_pretrain(config: "TrainConfig") -> dict[str, Any]:
     best_checkpoint_path = None
     train_metrics: dict[str, float] = {}
     val_metrics: dict[str, float] | None = None
+    complexity_input_source = str(config.tier_ppo.complexity_input_source)
 
     for epoch in range(1, int(ccm_cfg.epochs) + 1):
         train_steps = int(ccm_cfg.train_batches if ccm_cfg.train_batches is not None else len(train_loader))
@@ -356,6 +420,7 @@ def run_ccm_pretrain(config: "TrainConfig") -> dict[str, Any]:
             train_loader,
             optimizer,
             device,
+            complexity_input_source=complexity_input_source,
             max_batches=ccm_cfg.train_batches,
             reporter=train_reporter,
         )
@@ -370,6 +435,7 @@ def run_ccm_pretrain(config: "TrainConfig") -> dict[str, Any]:
                 wrapper,
                 val_loader,
                 device,
+                complexity_input_source=complexity_input_source,
                 max_batches=ccm_cfg.val_batches,
                 reporter=validation_reporter,
             )
@@ -379,7 +445,7 @@ def run_ccm_pretrain(config: "TrainConfig") -> dict[str, Any]:
                 config,
                 _checkpoint_payload(
                     ccm=ccm,
-                    model_size=config.model.size,
+                    config=config,
                     epoch=epoch,
                     train_metrics=train_metrics,
                     val_metrics=val_metrics,
@@ -423,7 +489,7 @@ def run_ccm_pretrain(config: "TrainConfig") -> dict[str, Any]:
         config,
         _checkpoint_payload(
             ccm=ccm,
-            model_size=config.model.size,
+            config=config,
             epoch=int(ccm_cfg.epochs),
             train_metrics=train_metrics,
             val_metrics=val_metrics,

@@ -328,6 +328,8 @@ class TierPPOWorkflow:
                 backbone_modules_pth=self.config.model.backbone_modules_pth,
                 expected_model_size=self.config.model.size,
                 expected_variant=self.config.tier_ppo.ccm_variant,
+                expected_input_source=self.config.tier_ppo.complexity_input_source,
+                expected_hidden_channels=self.config.tier_ppo.ccm_hidden_channels,
             )
         self.agent = TierPPOAgent(
             feature_dim=feature_dim,
@@ -703,6 +705,17 @@ class TierPPOWorkflow:
                 )
                 latest_checkpoint_path = save_checkpoint_artifact(
                     output_dir / "tier_ppo_latest.pth", self.config, checkpoint
+                )
+                # 每个 epoch 同时落一份可部署 Router，供周期性确定性评估选优。
+                save_router_artifact(
+                    output_dir / "routers" / f"tier_router_epoch_{epoch}.pt",
+                    build_router_artifact(
+                        model_size=self.config.model.size,
+                        detector_artifact_hash=self.catalogs[0].metadata.detector_artifact_hash,
+                        ccm_config=self._ccm_config(),
+                        router_state=self.agent.router.state_dict(),
+                        seen_catalog_hashes=sorted(seen_catalog_hashes),
+                    ),
                 )
                 # Catalog reward selects a training checkpoint only. Publication
                 # selection requires the separate deterministic COCO evaluation.

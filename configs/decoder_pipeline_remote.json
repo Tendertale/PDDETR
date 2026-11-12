@@ -1,0 +1,83 @@
+{
+  "pipeline_version": 1,
+  "output_dir": "/home/ardeon/ComputerVision/PMDETR_agent_runs/decoder_v1_20261111",
+  "model_size": "medium",
+  "base_detector_pth": "/home/ardeon/datasets/weights/rf-detr-medium.pth",
+  "coco_root": "/home/ardeon/datasets/coco2017",
+  "device": "cuda:0",
+  "num_workers": 4,
+  "seed": 42,
+  "print_freq": 50,
+
+  "encoder": {
+    "enabled": true,
+    "pipeline_config": "configs/encoder_pipeline_v2_remote.json",
+    "output_dir": "/home/ardeon/ComputerVision/PMDETR_agent_runs/pipeline_v2_20261111",
+    "smoke": false
+  },
+
+  "quality_calibration": {
+    "depth_candidates": [1, 2, 3, 4],
+    "query_candidates": [128, 192, 256, 300],
+    "dec_layers": 4,
+    "num_workers": 2,
+    "fp16_eval": false,
+    "square_resize_div_64": true
+  },
+
+  "latency_tables": [
+    {
+      "name": "server",
+      "mode": "measure",
+      "device": "cuda:0",
+      "warmup": 200,
+      "measure": 500,
+      "num_workers": 4,
+      "fp16_eval": false,
+      "required": true
+    },
+    {
+      "name": "rpi5",
+      "mode": "external",
+      "path": "latency_rpi5.json",
+      "required": true
+    }
+  ],
+
+  "catalog": {
+    "accuracy_max_ap_drop": 0.005,
+    "balanced_max_ap_drop": 0.010,
+    "latency_max_ap_drop": 0.030
+  },
+
+  "ccm_pretrain": {
+    "variant": "baseline",
+    "hidden_channels": 64,
+    "complexity_input_source": "flatten_token",
+    "epochs": 50,
+    "batch_size": 16,
+    "learning_rate": 0.001,
+    "weight_decay": 0.0001
+  },
+
+  "tier_ppo": {
+    "epochs": 20,
+    "rollout_steps_per_update": 2048,
+    "ppo_minibatch_size": 64,
+    "learning_rate": 0.0003,
+    "margin_threshold": 0.15,
+    "routing_overhead_ms": "measure",
+    "complexity_bypass_threshold": null,
+    "routes": ["accuracy", "balanced", "latency"],
+    "training_catalog": "server"
+  },
+
+  "evaluation": {
+    "epochs": [5, 10, 15, 20],
+    "include_training_best": true,
+    "routes": ["accuracy", "balanced", "latency"],
+    "warmup_images": 10,
+    "measurement_images": 100,
+    "print_freq": 50
+  }
+}

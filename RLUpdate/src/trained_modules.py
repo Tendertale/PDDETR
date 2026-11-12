@@ -204,6 +204,8 @@ def load_pretrained_ccm(
     backbone_modules_pth: str | Path,
     expected_model_size: str | None = None,
     expected_variant: str | None = None,
+    expected_input_source: str | None = None,
+    expected_hidden_channels: int | None = None,
 ) -> CcmLoadReport:
     """Strictly load CCM state and verify its detector/Backbone provenance."""
     artifact = Path(artifact_path).expanduser().resolve()
@@ -224,6 +226,19 @@ def load_pretrained_ccm(
     variant = str(payload.get("ccm_variant", "")).strip().lower()
     if expected_variant is not None and variant != expected_variant.strip().lower():
         raise ValueError(f"CCM variant mismatch: {variant!r} != {expected_variant!r}")
+
+    if expected_input_source is not None:
+        recorded_source = str(payload.get("complexity_input_source", "")).strip().lower()
+        if recorded_source != expected_input_source.strip().lower():
+            raise ValueError(
+                f"CCM complexity_input_source mismatch: {recorded_source!r} != {expected_input_source!r}"
+            )
+    if expected_hidden_channels is not None:
+        recorded_channels = payload.get("ccm_hidden_channels")
+        if recorded_channels is None or int(recorded_channels) != int(expected_hidden_channels):
+            raise ValueError(
+                f"CCM ccm_hidden_channels mismatch: {recorded_channels!r} != {expected_hidden_channels!r}"
+            )
 
     actual_base_hash = sha256_file(base_detector)
     if str(payload.get("base_detector_sha256", "")) != actual_base_hash:
