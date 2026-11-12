@@ -383,11 +383,12 @@ class DecoderPipeline:
     def _eval_targets(self) -> list[tuple[str, Path, str, str]]:
         """枚举 (tag, router, route, catalog) 评估组合；router 在 PPO 完成后才存在。"""
         eval_cfg = self.config["evaluation"]
+        catalog_filter = eval_cfg.get("catalogs") or self._available_catalogs()
         return [
             (tag, router, route, catalog_name)
             for tag, router in self._eval_candidates()
             for route in eval_cfg["routes"]
-            for catalog_name in self._available_catalogs()
+            for catalog_name in catalog_filter
             if self._catalog_path(catalog_name).is_file()
         ]
 
@@ -430,7 +431,7 @@ class DecoderPipeline:
         eval_cfg = self.config["evaluation"]
         selection: dict[str, Any] = {}
         selected_dir = self.root / "selected"
-        for catalog_name in self._available_catalogs():
+        for catalog_name in eval_cfg.get("catalogs") or self._available_catalogs():
             if not self._catalog_path(catalog_name).is_file():
                 continue
             for route in eval_cfg["routes"]:
