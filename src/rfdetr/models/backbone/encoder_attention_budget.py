@@ -510,9 +510,20 @@ def allocate_latency_constrained(
 
     fastest = adaptive(0.0, "latency_only")
     if not fastest["meets_targets"]:
-        fastest.update({"mode": "latency_constrained", "status": "TARGET_UNREACHABLE",
-                        "target_ratio_b": {str(b): float(v) for b, v in target_ratio_b.items()}})
-        return fastest
+        slack = 0.005
+        max_excess = float(fastest["worst_excess"]) + slack
+        fast_weights = {int(b): float(w) for b, w in fastest["batch_weights"].items()}
+        low, high, best_unreach = 0.0, min(float(gamma_max), 2.0), fastest
+        for _ in range(min(int(iterations), 20)):
+            mid = (low + high) / 2.0
+            candidate = solve(mid, "objective", fast_weights)
+            if float(candidate["worst_excess"]) <= max_excess:
+                low, best_unreach = mid, candidate
+            else:
+                high = mid
+        best_unreach.update({"mode": "latency_constrained", "status": "TARGET_UNREACHABLE",
+                             "target_ratio_b": {str(b): float(v) for b, v in target_ratio_b.items()}})
+        return best_unreach
     best = adaptive(float(gamma_max), "objective", warm=fastest["batch_weights"])
     if not best["meets_targets"]:
         low, high, best = 0.0, float(gamma_max), fastest

@@ -76,6 +76,7 @@ from run_encoder_stage1 import (
     _source_config,
     _sync,
     distill_stage1,
+    _eval_batch_size,
     evaluate_after,
     evaluate_before,
     evaluate_epochs,
@@ -324,6 +325,7 @@ def _validate_stage2_config(config: Mapping[str, Any], action: str) -> None:
             ap_limit = float(ap_limit)
             if not math.isfinite(ap_limit) or ap_limit < 0:
                 raise ValueError("evaluation.max_absolute_ap_drop must be null (report-only) or finite and nonnegative")
+        _eval_batch_size(config)
     if action == "evaluate-after":
         _require(config, ["recovery.epochs"])
     if action == "evaluate-epochs":

@@ -223,6 +223,13 @@ def _validate_config_v2(config: Mapping[str, Any], action: str) -> bool:
     return False
 
 
+def _eval_batch_size(config: Mapping[str, Any]) -> int:
+    raw = (config.get("evaluation") or {}).get("batch_size", 16)
+    if type(raw) is not int or raw < 1:
+        raise ValueError("evaluation.batch_size must be a positive integer")
+    return int(raw)
+
+
 def _validate_config(config: Mapping[str, Any], action: str) -> None:
     validate_wandb_config(config)
     if _is_v2(config) and _validate_config_v2(config, action):
@@ -479,6 +486,7 @@ def _validate_config(config: Mapping[str, Any], action: str) -> None:
             ap_limit = float(ap_limit)
             if not math.isfinite(ap_limit) or ap_limit < 0:
                 raise ValueError("evaluation.max_absolute_ap_drop must be null (report-only) or finite and nonnegative")
+        _eval_batch_size(config)
     if action == "evaluate-after":
         _require(config, ["recovery.epochs"])
     if action == "evaluate-epochs":
@@ -1036,7 +1044,8 @@ def compensate_stage1(config: Mapping[str, Any]) -> dict[str, Any]:
     save_stage1_checkpoint(str(ls_path), student, ls_payload)
     val = evaluation_dataset(Path(config["coco_root"]), "val", resolution)
     print("[stage1/compensate] evaluating the compensated model on complete val2017", flush=True)
-    result = measure_ap(student, args, val, len(val), device, output, "stage1_unrecovered_ls")
+    result = measure_ap(student, args, val, len(val), device, output, "stage1_unrecovered_ls",
+                        batch_size=_eval_batch_size(config))
     before = read_json(before_path)
     ap_pre = before["candidate_result"]["metrics"]["AP"]
     ap_ls = result["metrics"]["AP"]
@@ -1775,7 +1784,8 @@ def _baseline_ap(config: Mapping[str, Any], device: torch.device) -> dict[str, A
     data = evaluation_dataset(Path(config["coco_root"]), "val", int(args.resolution))
     if len(data) != 5000:
         raise ValueError(f"Expected complete COCO val2017 with 5,000 images, found {len(data)}")
-    result = measure_ap(model, args, data, len(data), device, output, "baseline")
+    result = measure_ap(model, args, data, len(data), device, output, "baseline",
+                        batch_size=_eval_batch_size(config))
     record = {**expected, "result": result}
     write_json(path, record)
     del model
@@ -1795,7 +1805,8 @@ def evaluate_before(config: Mapping[str, Any], files: StageFiles = STAGE1_FILES,
     model, _backbone, args, payload = _load_dense_model(
         config, checkpoint, device, loader=files.loader)
     data = evaluation_dataset(Path(config["coco_root"]), "val", int(args.resolution))
-    result = measure_ap(model, args, data, len(data), device, output, "stage1_unrecovered")
+    result = measure_ap(model, args, data, len(data), device, output, "stage1_unrecovered",
+                        batch_size=_eval_batch_size(config))
     baseline_ap = baseline["metrics"]["AP"]
     candidate_ap = result["metrics"]["AP"]
     drop = None if baseline_ap is None or candidate_ap is None else baseline_ap - candidate_ap
@@ -2152,7 +2163,8 @@ def evaluate_after(config: Mapping[str, Any], files: StageFiles = STAGE1_FILES,
         config, checkpoint, device, require_recovery_epochs=int(config["recovery"]["epochs"]),
         loader=files.loader)
     data = evaluation_dataset(Path(config["coco_root"]), "val", int(args.resolution))
-    result = measure_ap(model, args, data, len(data), device, output, "stage1_recovered")
+    result = measure_ap(model, args, data, len(data), device, output, "stage1_recovered",
+                        batch_size=_eval_batch_size(config))
     baseline_ap = baseline["metrics"]["AP"]
     recovered_ap = result["metrics"]["AP"]
     drop = None if baseline_ap is None or recovered_ap is None else baseline_ap - recovered_ap
@@ -2208,7 +2220,8 @@ def evaluate_epochs(config: Mapping[str, Any], files: StageFiles = STAGE1_FILES,
         if data is None:
             data = evaluation_dataset(Path(config["coco_root"]), "val", int(args.resolution))
         result = measure_ap(model, args, data, len(data), device, output,
-                            f"stage1_recovered_epoch_{epoch}")
+                            f"stage1_recovered_epoch_{epoch}",
+                            batch_size=_eval_batch_size(config))
         baseline_ap = baseline["metrics"]["AP"]
         epoch_ap = result["metrics"]["AP"]
         drop = None if baseline_ap is None or epoch_ap is None else baseline_ap - epoch_ap

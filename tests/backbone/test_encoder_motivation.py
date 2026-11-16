@@ -403,3 +403,43 @@ def test_real_small_detector_gradient_full_latency_and_coco_ap_entry(tmp_path, s
     assert result["metrics"]["AP"] is not None
     predictions = [json.loads(line) for line in (tmp_path / "entry_smoke_predictions.jsonl").read_text().splitlines()]
     assert predictions and all(row["image_id"] == 1 and 1 <= row["category_id"] <= 90 for row in predictions)
+
+
+def test_measure_ap_batched_matches_single_image_results(tmp_path: Path) -> None:
+    coco = tmp_path / "coco"
+    annotations = coco / "annotations"
+    val_dir = coco / "val2017"
+    annotations.mkdir(parents=True)
+    val_dir.mkdir(parents=True)
+    image_entries = []
+    annotation_entries = []
+    for image_id in (1, 2, 3):
+        image_path = val_dir / f"fixture_{image_id}.png"
+        Image.new("RGB", (64, 64), (image_id * 40, 128, 255 - image_id * 40)).save(image_path)
+        image_entries.append({"id": image_id, "file_name": image_path.name, "width": 64, "height": 64})
+        annotation_entries.append({
+            "id": image_id, "image_id": image_id, "category_id": 1,
+            "bbox": [10, 10, 20, 20], "area": 400, "iscrowd": 0,
+        })
+    (annotations / "instances_val2017.json").write_text(json.dumps({
+        "info": {},
+        "images": image_entries,
+        "categories": [{"id": category, "name": f"fixture_{category}"} for category in range(1, 91)],
+        "annotations": annotation_entries,
+    }), encoding="utf-8")
+    data = dataset(coco, "val", 64)
+    torch.manual_seed(0)
+    args = populate_args(**RFDETRMediumConfig(pretrain_weights="software-fixture-only.pth", device="cpu", resolution=64).model_dump())
+    model = build_model(args).eval()
+    device = torch.device("cpu")
+    single = measure_ap(model, args, data, 3, device, tmp_path, "bs1", batch_size=1)
+    batched = measure_ap(model, args, data, 3, device, tmp_path, "bs2", batch_size=2)
+    assert single["image_ids"] == batched["image_ids"] == [1, 2, 3]
+    assert single["metrics"]["AP"] == pytest.approx(batched["metrics"]["AP"], abs=1e-6)
+    rows_b1 = [json.loads(line) for line in (tmp_path / "bs1_predictions.jsonl").read_text().splitlines()]
+    rows_b2 = [json.loads(line) for line in (tmp_path / "bs2_predictions.jsonl").read_text().splitlines()]
+    assert len(rows_b1) == len(rows_b2)
+    for r1, r2 in zip(rows_b1, rows_b2):
+        assert r1["image_id"] == r2["image_id"] and r1["category_id"] == r2["category_id"]
+        assert r1["score"] == pytest.approx(r2["score"], abs=1e-5)
+        assert r1["bbox"] == pytest.approx(r2["bbox"], abs=1e-4)

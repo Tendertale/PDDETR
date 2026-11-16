@@ -64,7 +64,7 @@ from run_encoder_stage1 import (
     read_json,
     write_record,
 )
-from run_encoder_motivation import read_id_list
+from run_encoder_motivation import measure_ap, read_id_list
 from run_encoder_pruning_probe import dataset, images_by_ids, report, write_json
 
 
@@ -613,37 +613,20 @@ def action_measure_outputs(config: Mapping[str, Any], out: Path, device: torch.d
 @torch.no_grad()
 def _measure_ap(model, args, data, count: int, device, output: Path, label: str,
                 image_ids: Sequence[int] | None, progress: DiagProgress,
-                variant: int, variants: int, total: int) -> dict[str, Any]:
+                variant: int, variants: int, total: int, batch_size: int = 16) -> dict[str, Any]:
     """measure_ap equivalent with per-image terminal progress lines."""
-    model.eval()
-    _, postprocessors = build_criterion_and_postprocessors(args)
-    evaluator = CocoEvaluator(data.coco, ("bbox",), max_dets=100)
-    ids = []
-    file_label = label.replace(":", "_")
-    with (output / f"{file_label}_predictions.jsonl").open("w", encoding="utf-8") as stream:
-        index = 0
-        selected = images_by_ids(data, list(image_ids)) if image_ids is not None else (
-            (int(target["image_id"]), image, target)
-            for image, target in (data[i] for i in range(min(count, len(data)))))
-        for image_id, image, target in selected:
-            index += 1
-            predictions = model(image.unsqueeze(0).to(device))
-            results = postprocessors(predictions, target["orig_size"].unsqueeze(0).to(device))
-            result = {key: value.detach().cpu() for key, value in results[0].items()}
-            for row in evaluator.prepare_for_coco_detection({image_id: result}):
-                stream.write(json.dumps(row) + "\n")
-            evaluator.update({image_id: result})
-            ids.append(image_id)
-            progress.image(variant, variants, index, total, extra=f"ap:{label}")
-    evaluator.synchronize_between_processes()
-    evaluator.accumulate()
-    evaluator.summarize()
-    stats = evaluator.coco_eval["bbox"].stats
-    indices = {"AP": 0, "AP50": 1, "AP75": 2, "APS": 3, "APM": 4, "APL": 5, "AR100": 8}
-    return {"metrics": {name: float(stats[i]) * 100 if stats[i] >= 0 else None
-                        for name, i in indices.items()},
-            "image_ids": ids, "sample_count": len(ids), "scale": "0-100", "max_dets": 100,
-            "split": "val2017", "full_coco_val2017": len(ids) == len(data) == 5000}
+    return measure_ap(
+        model,
+        args,
+        data,
+        count,
+        device,
+        output,
+        label.replace(":", "_"),
+        image_ids=list(image_ids) if image_ids is not None else None,
+        batch_size=batch_size,
+        on_image=lambda index: progress.image(variant, variants, index, total, extra=f"ap:{label}"),
+    )
 
 
 def _tap_eval(student, student_bb, teacher, teacher_bb, val_data, val_ids, device,
@@ -691,7 +674,8 @@ def _variant_eval_and_row(out: Path, config: Mapping[str, Any], model, args, tea
                           base: Mapping[str, Any]) -> dict[str, Any]:
     progress.phase(f"{label}: full val2017 AP")
     ap = _measure_ap(model, args, val_data, len(val_data), device, out, label,
-                     None, progress, variant, variants, len(val_data))
+                     None, progress, variant, variants, len(val_data),
+                     batch_size=int(config["outputs"]["batch_size"]))
     progress.phase(f"{label}: tap metrics on {len(val_ids)} val images")
     taps = _tap_eval(model, _backbone(model), teacher, teacher_bb, val_data, val_ids,
                      device, int(config["outputs"]["batch_size"]), label, progress,

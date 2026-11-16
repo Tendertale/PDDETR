@@ -180,6 +180,7 @@
   "evaluation": {
     "dataset": "val2017",
     "image_limit": 0,
+    "batch_size": 16,
     "epoch_checkpoints": [5, 8, 10],
     "metrics": ["AP", "AP50", "AP75", "APS", "APM", "APL"],
     "ap_scale": "0_to_100",
