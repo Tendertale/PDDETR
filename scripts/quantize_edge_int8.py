@@ -26,7 +26,12 @@ import numpy as np
 import onnx
 
 import edge_runtime
-from onnxruntime.quantization import CalibrationDataReader, QuantType, quantize_static
+from onnxruntime.quantization import (
+    CalibrationDataReader,
+    QuantType,
+    quantize_dynamic,
+    quantize_static,
+)
 from onnxruntime.quantization.calibrate import CalibrationMethod
 from onnxruntime.quantization.shape_inference import quant_pre_process
 
@@ -234,6 +239,70 @@ def _validate_quantized(model: onnx.ModelProto, op_types, selected_groups,
     return report
 
 
+def _select_dynamic_nodes(model: onnx.ModelProto, groups, roles):
+    """Select MatMul nodes on the un-preprocessed graph for DynamicQuantizeMatMul.
+
+    Running dynamic quantization without ``quant_pre_process`` keeps ``MatMul``
+    nodes intact (instead of fusing them into ``Gemm``, which ORT's dynamic
+    quantizer skips) while preserving ORT's fused ``Gelu`` kernel.
+    """
+    raw_matmuls = _quantizable_nodes(model, ["MatMul"])
+    act_act = set(_act_act_matmuls(model))
+    high_rank = set(_matmuls_with_high_rank_weights(model))
+    excluded = sorted(
+        {n.name for n in raw_matmuls if any(s in n.name for s in EXCLUDE_SUBSTRINGS_FULL)}
+        | act_act
+        | high_rank
+    )
+    excluded_set = set(excluded)
+    wanted: list[str] = []
+    for n in raw_matmuls:
+        if n.name in excluded_set:
+            continue
+        if groups:
+            if not any(GROUP_SUBSTRINGS[g] in n.name for g in groups):
+                continue
+            if roles and GROUP_SUBSTRINGS["encoder"] in n.name:
+                if not any(any(s in n.name for s in ENCODER_ROLE_SUBSTRINGS[r])
+                           for r in roles):
+                    continue
+        wanted.append(n.name)
+    return sorted(wanted), excluded, sorted(act_act), sorted(high_rank)
+
+
+def _dynamic_census(qmodel: onnx.ModelProto) -> dict:
+    """Count dynamically quantized vs remaining FP32 MatMul/Gemm/Conv ops."""
+    census = {}
+    for n in qmodel.graph.node:
+        if n.op_type not in {"MatMul", "Gemm", "Conv",
+                             "DynamicQuantizeMatMul", "MatMulInteger",
+                             "MatMulIntegerToFloat"}:
+            continue
+        group = _group_of(n.name)
+        bucket = census.setdefault(group, {"quantized": 0, "fp32": 0})
+        if n.op_type in {"DynamicQuantizeMatMul", "MatMulInteger",
+                         "MatMulIntegerToFloat"}:
+            bucket["quantized"] += 1
+        else:
+            bucket["fp32"] += 1
+    return {g: b for g, b in sorted(census.items())}
+
+
+def _validate_dynamic_quantized(qmodel: onnx.ModelProto, selected_groups) -> dict:
+    failures = []
+    for n in qmodel.graph.node:
+        if n.op_type in {"DynamicQuantizeMatMul", "MatMulInteger", "MatMulIntegerToFloat"}:
+            if any(s in n.name for s in EXCLUDE_SUBSTRINGS_FULL):
+                failures.append(f"excluded node was dynamically quantized: {n.name}")
+    census = _dynamic_census(qmodel)
+    for group in selected_groups or ():
+        if census.get(group, {}).get("quantized", 0) == 0:
+            failures.append(f"selected group {group!r} has 0 dynamically quantized nodes")
+    if failures:
+        raise SystemExit("[quant] dynamic validation FAILED:\n  " + "\n  ".join(failures))
+    return census
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--onnx", type=Path, required=True)
@@ -241,7 +310,8 @@ def main() -> None:
                         help="output .onnx path")
     parser.add_argument("--meta", type=Path, default=None,
                         help="quant_meta.json path (default: next to --out)")
-    parser.add_argument("--variant", choices=["int8_full", "int8_encoder"],
+    parser.add_argument("--variant",
+                        choices=["int8_full", "int8_encoder", "int8_dynamic"],
                         default=None)
     parser.add_argument("--groups", type=str, default=None,
                         help="comma list of encoder,projector,decoder; "
@@ -250,14 +320,17 @@ def main() -> None:
                         help="comma list of qkv,o,fc1,fc2; restrict encoder "
                              "quantization to these roles (requires encoder "
                              "in --groups)")
+    parser.add_argument("--dynamic-per-channel", action="store_true",
+                        help="enable per-channel weights in int8_dynamic mode "
+                             "(recommended on ARMv8.2 Cortex-A76 for highest AP/speed)")
     parser.add_argument("--check", type=Path, default=None, metavar="ONNX",
                         help="only run the weight-quantization census on an "
                              "existing model and exit")
     parser.add_argument("--skip-act-act", action="store_true",
                         help="exclude MatMul nodes whose both inputs are "
                              "non-constant (QK^T, attn*V style)")
-    parser.add_argument("--coco-root", type=Path, required=True)
-    parser.add_argument("--res", type=int, required=True)
+    parser.add_argument("--coco-root", type=Path, default=None)
+    parser.add_argument("--res", type=int, default=None)
     parser.add_argument("--calib-images", type=int, default=256)
     parser.add_argument("--seed", type=int, default=20261028)
     parser.add_argument("--calibrate-method",
@@ -291,7 +364,8 @@ def main() -> None:
         unknown = set(groups) - set(GROUP_SUBSTRINGS)
         if unknown:
             parser.error(f"unknown groups: {sorted(unknown)}")
-        args.variant = "int8_groups"
+        if args.variant != "int8_dynamic":
+            args.variant = "int8_groups"
     roles = None
     if args.encoder_roles:
         roles = [r.strip() for r in args.encoder_roles.split(",") if r.strip()]
@@ -302,6 +376,63 @@ def main() -> None:
             parser.error("--encoder-roles requires 'encoder' in --groups")
     if args.variant is None:
         parser.error("need --variant or --groups")
+
+    if args.variant == "int8_dynamic":
+        nodes_to_quantize, excluded, act_act, high_rank = _select_dynamic_nodes(
+            model, groups, roles
+        )
+        if not nodes_to_quantize:
+            raise RuntimeError("int8_dynamic matched 0 MatMul nodes")
+        per_channel = bool(args.dynamic_per_channel)
+        print(f"[quant] quantize_dynamic per_channel={per_channel} "
+              f"include={len(nodes_to_quantize)} exclude={len(excluded)}",
+              flush=True)
+        quantize_dynamic(
+            str(args.onnx),
+            str(args.out),
+            weight_type=QuantType.QInt8,
+            per_channel=per_channel,
+            reduce_range=False,
+            op_types_to_quantize=["MatMul"],
+            nodes_to_quantize=nodes_to_quantize,
+        )
+        qmodel = onnx.load(str(args.out))
+        onnx.checker.check_model(qmodel)
+        validation = _validate_dynamic_quantized(
+            qmodel, groups or ["encoder", "decoder"]
+        )
+        print(f"[quant] dynamic validation census: {json.dumps(validation)}", flush=True)
+        histogram = Counter(n.op_type for n in qmodel.graph.node)
+        meta = {
+            "variant": "int8_dynamic",
+            "source_onnx": str(args.onnx),
+            "quant_format": "DynamicQuantizeMatMul",
+            "weight_type": "QInt8",
+            "per_channel": per_channel,
+            "reduce_range": False,
+            "op_types": ["MatMul"],
+            "groups": groups,
+            "encoder_roles": roles,
+            "skip_act_act": True,
+            "act_act_excluded": act_act,
+            "high_rank_weight_excluded": high_rank,
+            "excluded_nodes": excluded,
+            "excluded_count": len(excluded),
+            "included_count": len(nodes_to_quantize),
+            "quant_census": validation,
+            "op_histogram": dict(histogram),
+            "file_size_bytes": args.out.stat().st_size,
+        }
+        meta_path = args.meta or args.out.with_suffix(".quant_meta.json")
+        meta_path.parent.mkdir(parents=True, exist_ok=True)
+        meta_path.write_text(json.dumps(meta, indent=2))
+        print(f"[quant] wrote {args.out} ({meta['file_size_bytes'] / 1e6:.1f} MB) "
+              f"DynamicQuantizeMatMul={histogram.get('DynamicQuantizeMatMul', 0)}",
+              flush=True)
+        return
+
+    if args.coco_root is None or args.res is None:
+        parser.error("--coco-root and --res are required for static quantization")
 
     pre_path = args.out.with_suffix(".pre.onnx")
     print(f"[quant] quant_pre_process -> {pre_path}", flush=True)

@@ -83,9 +83,38 @@ def postprocess(boxes: np.ndarray, logits: np.ndarray, orig_hw, num_select: int)
     return {"scores": scores, "labels": labels.astype(np.int64), "boxes": xyxy}
 
 
-def make_session(path, threads: int = 4, spinning: bool = True,
-                 opt_level: str = "all", optimized_cache=None):
-    """CPUExecutionProvider session tuned for a small edge CPU."""
+def pin_process(cores) -> bool:
+    """Pin all threads of the calling process (plus future child threads) to ``cores``."""
+    if hasattr(os, "sched_setaffinity"):
+        try:
+            mask = {int(c) for c in cores}
+            tids = [0]
+            task_dir = Path("/proc/self/task")
+            if task_dir.is_dir():
+                tids.extend(int(p.name) for p in task_dir.iterdir() if p.name.isdigit())
+            for tid in set(tids):
+                try:
+                    os.sched_setaffinity(tid, mask)
+                except OSError:
+                    pass
+            return True
+        except (AttributeError, OSError, ValueError):
+            return False
+    return False
+
+
+def make_session(path, threads: int = 3, spinning: bool = False,
+                 opt_level: str = "all", optimized_cache=None,
+                 worker_cores=None):
+    """CPUExecutionProvider session tuned for Raspberry Pi 5 core isolation.
+
+    Defaults to ``threads=3`` and ``spinning=False`` so ORT yields immediately
+    between barriers instead of busy-waiting against video capture/Qt/IO tasks.
+    When ``worker_cores`` is set on Linux, pins the process before constructing
+    the ORT thread pool so intra-op workers strictly inherit that core mask.
+    """
+    if worker_cores is not None:
+        pin_process(worker_cores)
     opts = ort.SessionOptions()
     opts.intra_op_num_threads = int(threads)
     opts.inter_op_num_threads = 1

@@ -208,32 +208,36 @@ PIPELINE_MODES = ("shared4", "shared4_nospin", "pinned31")
 
 
 def _e2e_pipelined(paths, res, num_select, onnx_path, mode, threads, reader_core,
-                   label, progress=None):
+                   label, progress=None, worker_cores=None):
     """mode: shared4 (ORT=threads, spinning, unpinned reader),
     shared4_nospin (same, no spinning), pinned31 (reader pinned to
-    reader_core, main/ORT pinned to the rest, ORT=threads-1, no spinning)."""
+    reader_core, main/ORT pinned to the rest or explicit worker_cores, no spinning)."""
     if mode == "pinned31":
-        try:
-            avail = sorted(os.sched_getaffinity(0))
-        except (AttributeError, OSError):
-            avail = list(range(int(threads)))
-        cores = set(avail[: int(threads)])
-        if reader_core not in cores:
-            reader_core = avail[0]
-            cores = set(avail[: int(threads)])
-        worker_cores = sorted(cores - {reader_core}) or sorted(cores)
-        edge_runtime.pin_thread(worker_cores)
-        ort_threads = max(1, len(worker_cores))
+        if worker_cores:
+            resolved_workers = sorted(int(c) for c in worker_cores if int(c) != int(reader_core))
+            if not resolved_workers:
+                resolved_workers = sorted(int(c) for c in worker_cores)
+        else:
+            try:
+                avail = sorted(os.sched_getaffinity(0))
+            except (AttributeError, OSError):
+                avail = list(range(max(4, int(threads) + 1)))
+            resolved_workers = [c for c in avail if c != int(reader_core)][:max(1, int(threads))]
+            if not resolved_workers:
+                resolved_workers = avail[:max(1, int(threads))]
+        edge_runtime.pin_process(resolved_workers)
+        ort_threads = max(1, min(int(threads), len(resolved_workers)))
         spinning = False
         prefetch_core = reader_core
     elif mode in ("shared4", "shared4_nospin"):
+        resolved_workers = sorted(int(c) for c in worker_cores) if worker_cores else None
         ort_threads = int(threads)
         spinning = mode == "shared4"
         prefetch_core = None
     else:
         raise ValueError(f"unknown pipeline mode {mode}")
     session = edge_runtime.make_session(
-        onnx_path, threads=ort_threads, spinning=spinning)
+        onnx_path, threads=ort_threads, spinning=spinning, worker_cores=resolved_workers)
     fetcher = edge_runtime.Prefetcher(paths, res, maxsize=4,
                                       reader_core=prefetch_core).start()
     run, e2e = [], []
@@ -274,6 +278,10 @@ def worker(job_path: Path, result_path: Path) -> None:
     num_select = int(model["num_select"])
     onnx_path = model["onnx"]
     threads = int(job["threads"])
+    spinning = bool(job.get("spinning", False))
+    worker_cores = job.get("worker_cores")
+    if worker_cores:
+        worker_cores = [int(c) for c in worker_cores]
     warmup = int(job["warmup"])
     iters = int(job["iters"])
     tag = f"[{job['index']}/{job['total']}] {name}"
@@ -282,6 +290,7 @@ def worker(job_path: Path, result_path: Path) -> None:
         print(f"{tag} {msg}", flush=True)
 
     result = {"name": name, "precision": model.get("precision", "fp32"),
+              "threads": threads, "spinning": spinning, "worker_cores": worker_cores,
               "soc_before": _soc_status()}
     started = time.perf_counter()
 
@@ -292,8 +301,9 @@ def worker(job_path: Path, result_path: Path) -> None:
                     else np.random.randint(0, 256, (1, res, res, 3), dtype=np.uint8))
         result["sweep"] = {}
         for t in sweep:
-            session = edge_runtime.make_session(onnx_path, threads=t)
-            progress(f"forward sweep t={t} start")
+            session = edge_runtime.make_session(
+                onnx_path, threads=t, spinning=spinning, worker_cores=worker_cores)
+            progress(f"forward sweep t={t} spinning={spinning} cores={worker_cores} start")
             result["sweep"][str(t)] = _forward_bench(
                 session, image_u8, max(5, warmup // 2), iters,
                 progress=lambda j, m, t=t: progress(f"forward t={t} iter {j}/{m}"))
@@ -301,7 +311,8 @@ def worker(job_path: Path, result_path: Path) -> None:
             gc.collect()
     else:
         t0 = time.perf_counter()
-        session = edge_runtime.make_session(onnx_path, threads=threads)
+        session = edge_runtime.make_session(
+            onnx_path, threads=threads, spinning=spinning, worker_cores=worker_cores)
         result["session_create_ms"] = (time.perf_counter() - t0) * 1000
         result["model_size_bytes"] = Path(onnx_path).stat().st_size
 
@@ -328,16 +339,18 @@ def worker(job_path: Path, result_path: Path) -> None:
             result["e2e_serial"] = result["e2e_serial_rounds"][0]
             del session
             gc.collect()
+            modes_to_run = job.get("pipeline_modes") or list(PIPELINE_MODES)
             result["e2e_pipelines"] = {}
-            for mode in PIPELINE_MODES:
+            for mode in modes_to_run:
                 result["e2e_pipelines"][mode] = []
                 for r in range(rounds):
                     progress(f"e2e_{mode} r{r + 1} start")
                     result["e2e_pipelines"][mode].append(_e2e_pipelined(
                         paths, res, num_select, onnx_path, mode, threads,
                         int(job.get("reader_core", 0)),
-                        f"e2e_{mode} r{r + 1}", progress))
-            result["e2e_pipelined"] = result["e2e_pipelines"]["pinned31"][0]
+                        f"e2e_{mode} r{r + 1}", progress, worker_cores=worker_cores))
+            if "pinned31" in result["e2e_pipelines"] and result["e2e_pipelines"]["pinned31"]:
+                result["e2e_pipelined"] = result["e2e_pipelines"]["pinned31"][0]
         else:
             del session
             gc.collect()
@@ -417,7 +430,14 @@ def main() -> None:
     parser.add_argument("--out", type=Path, default=Path("bench_out"))
     parser.add_argument("--warmup", type=int, default=20)
     parser.add_argument("--iters", type=int, default=100)
-    parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("--threads", type=int, default=3)
+    parser.add_argument("--worker-cores", type=str, default="1,2,3",
+                        help="comma-separated CPU cores for ORT inference worker "
+                             "(e.g. '1,2,3' for Plan 3+1 isolating core 0 for Qt/IO)")
+    parser.add_argument("--spinning", action="store_true",
+                        help="enable ORT intra-op busy spinning (off by default)")
+    parser.add_argument("--pipeline-modes", type=str, default=None,
+                        help="comma-separated subset of shared4,shared4_nospin,pinned31")
     parser.add_argument("--reader-core", type=int, default=0)
     parser.add_argument("--cool-temp", type=float, default=60.0)
     parser.add_argument("--cool-max-wait", type=float, default=120.0)
@@ -429,6 +449,16 @@ def main() -> None:
                         help="repeat each e2e mode this many times")
     parser.add_argument("--only", type=str, default=None)
     args = parser.parse_args()
+
+    worker_cores = (
+        [int(c) for c in args.worker_cores.split(",") if c.strip()]
+        if args.worker_cores and args.worker_cores.lower() != "none"
+        else None
+    )
+    pipeline_modes = (
+        [m.strip() for m in args.pipeline_modes.split(",") if m.strip()]
+        if args.pipeline_modes else None
+    )
 
     if args.command == "__worker__":
         worker(args.job, args.result)
@@ -456,7 +486,8 @@ def main() -> None:
         for i, m in enumerate([m for m in models if m["name"] in wanted]):
             _cool_down(args.cool_temp, args.cool_max_wait, args.cool_sleep)
             job = {"model": m, "index": i + 1, "total": len(models),
-                   "threads": args.threads, "warmup": args.warmup,
+                   "threads": args.threads, "spinning": args.spinning,
+                   "worker_cores": worker_cores, "warmup": args.warmup,
                    "iters": args.iters, "sweep_threads": sweep,
                    "reader_core": args.reader_core}
             results.append(_run_worker(job, out_dir, m["name"]))
@@ -467,8 +498,10 @@ def main() -> None:
     for i, m in enumerate(models):
         _cool_down(args.cool_temp, args.cool_max_wait, args.cool_sleep)
         job = {"model": m, "index": i + 1, "total": total,
-               "threads": args.threads, "warmup": args.warmup,
-               "iters": args.iters, "reader_core": args.reader_core,
+               "threads": args.threads, "spinning": args.spinning,
+               "worker_cores": worker_cores, "pipeline_modes": pipeline_modes,
+               "warmup": args.warmup, "iters": args.iters,
+               "reader_core": args.reader_core,
                "e2e_rounds": args.e2e_rounds,
                "images": str(args.images) if args.images else None}
         results.append(_run_worker(job, out_dir, m["name"]))

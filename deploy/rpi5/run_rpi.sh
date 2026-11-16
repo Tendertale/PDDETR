@@ -7,12 +7,16 @@ cd "$(dirname "$0")"
 
 ITERS=100
 WARMUP=20
-THREADS=4
+THREADS=3
+WORKER_CORES=1,2,3
+READER_CORE=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --iters) ITERS="$2"; shift 2 ;;
     --warmup) WARMUP="$2"; shift 2 ;;
     --threads) THREADS="$2"; shift 2 ;;
+    --worker-cores) WORKER_CORES="$2"; shift 2 ;;
+    --reader-core) READER_CORE="$2"; shift 2 ;;
     *) echo "unknown arg: $1" >&2; exit 1 ;;
   esac
 done
@@ -29,34 +33,39 @@ pip install -r requirements-rpi.txt
 OUT="bench_out_$(date +%Y%m%d_%H%M%S)"
 mkdir -p "$OUT"
 
-echo "== full bench: all models =="
+echo "== full bench (Plan 3+1 hard core isolation: worker_cores=$WORKER_CORES reader_core=$READER_CORE no-spin) =="
 python bench_rpi.py \
   --models models.json \
   --images images \
   --out "$OUT/full" \
   --threads "$THREADS" \
+  --worker-cores "$WORKER_CORES" \
+  --reader-core "$READER_CORE" \
+  --pipeline-modes pinned31 \
   --warmup "$WARMUP" \
   --iters "$ITERS"
 
-echo "== thread sweep: stage2_576 fp32 + int8_mixed_v3 =="
+echo "== thread sweep: stage2_576_int8_dynamic (1,2,3 on isolated cores + 4 shared) =="
 python bench_rpi.py \
   --models models.json \
   --out "$OUT/sweep" \
   --threads "$THREADS" \
+  --worker-cores none \
   --warmup "$WARMUP" \
   --iters "$ITERS" \
   --thread-sweep 1,2,3,4 \
-  --sweep-models stage2_576_fp32,stage2_576_int8_mixed_v3
+  --sweep-models stage2_576_int8_dynamic,stage2_576_int8_mixed_v3
 
-echo "== serial vs pipelined modes (2 rounds): stage2_576 fp32 + int8_mixed_v3 =="
+echo "== pipeline isolation A/B (pinned31 vs shared4 vs shared4_nospin) =="
 python bench_rpi.py \
   --models models.json \
   --images images \
   --out "$OUT/pipeline_ab" \
-  --threads "$THREADS" \
+  --threads 4 \
+  --worker-cores none \
   --warmup "$WARMUP" \
   --iters "$ITERS" \
-  --e2e-rounds 2 \
-  --only stage2_576_fp32,stage2_576_int8_mixed_v3
+  --e2e-rounds 1 \
+  --only stage2_576_int8_dynamic,stage2_576_fp32
 
 echo "== done; results in $OUT =="
