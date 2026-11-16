@@ -4,7 +4,7 @@
   "model_size": "medium",
   "base_detector_pth": "/home/ardeon/datasets/weights/rf-detr-medium.pth",
   "coco_root": "/home/ardeon/datasets/coco2017",
-  "device": "cuda:0",
+  "device": "cuda",
   "num_workers": 4,
   "seed": 42,
   "print_freq": 50,
@@ -20,6 +20,7 @@
     "depth_candidates": [1, 2, 3, 4],
     "query_candidates": [128, 192, 256, 300],
     "dec_layers": 4,
+    "batch_size": 16,
     "num_workers": 2,
     "fp16_eval": false,
     "square_resize_div_64": true
@@ -29,7 +30,7 @@
     {
       "name": "server",
       "mode": "measure",
-      "device": "cuda:0",
+      "device": "cuda",
       "warmup": 200,
       "measure": 500,
       "num_workers": 4,
@@ -40,7 +41,7 @@
       "name": "rpi5",
       "mode": "external",
       "path": "latency_rpi5.json",
-      "required": true
+      "required": false
     }
   ],
 

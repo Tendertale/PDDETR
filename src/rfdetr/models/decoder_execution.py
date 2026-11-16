@@ -11,7 +11,7 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True)
 class DecoderExecution:
-    """为一次 batch-size=1 前向唯一选择一个深度/查询数 Pair。
+    """为一次固定 Pair 前向唯一选择一个深度/查询数 Pair。
 
     路由模式、设备信息、Catalog 和 PPO 状态刻意留在检测器外部。值对象保持很小，
     才能确保标定得到的 Pair 在训练、评估、标定与部署中走同一模型接口。
@@ -27,14 +27,14 @@ class DecoderExecution:
             raise ValueError("query must be a positive integer")
 
     def validate(self, max_depth: int, max_query: int, batch_size: int) -> None:
-        """验证 Pair 与当前检测器容量和单图像执行约束一致。
+        """验证 Pair 与当前检测器容量及合法正整数批次大小一致。
 
-        固定 batch-size=1 是实验口径的一部分：每张图对应一个 Pair，避免在 batch
-        内重新分配样本后产生额外调度开销并改变设备延迟含义。
+        显式传入同一固定 Pair 时整批共享 `(depth, query)`，支持 `batch_size >= 1`；
+        按图像独立选择的动态路由仍由 `pair_controller` 边界约束为 `batch_size=1`。
         """
-        if batch_size != 1:
+        if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
             raise ValueError(
-                f"calibrated Pair decoder execution requires batch_size=1, got {batch_size}"
+                f"DecoderExecution requires a positive integer batch_size, got {batch_size}"
             )
         if self.depth > max_depth:
             raise ValueError(f"depth must be in [1, {max_depth}], got {self.depth}")

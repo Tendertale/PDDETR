@@ -167,7 +167,7 @@ class LWDETR(nn.Module):
         if isinstance(samples, (list, torch.Tensor)):
             samples = nested_tensor_from_tensor_list(samples)
         pair_controller = getattr(self, "pair_controller", None)
-        if (decoder_execution is not None or pair_controller is not None) and int(samples.tensors.shape[0]) != 1:
+        if decoder_execution is None and pair_controller is not None and int(samples.tensors.shape[0]) != 1:
             raise ValueError(
                 "calibrated Pair decoder execution requires batch_size=1, "
                 f"got {samples.tensors.shape[0]}"

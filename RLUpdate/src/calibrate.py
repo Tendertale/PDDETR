@@ -69,8 +69,8 @@ def _parse_batch_size_one(value: str) -> int:
         batch_size = int(value)
     except ValueError as error:
         raise argparse.ArgumentTypeError("batch size must be an integer") from error
-    if batch_size < 1:
-        raise argparse.ArgumentTypeError("batch size must be a positive integer")
+    if batch_size != 1:
+        raise argparse.ArgumentTypeError("formal latency calibration requires batch_size=1")
     return batch_size
 
 

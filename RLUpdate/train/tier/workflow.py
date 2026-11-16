@@ -469,7 +469,7 @@ class TierPPOWorkflow:
                     old_log_prob=torch.as_tensor(routing_meta["log_prob"], device=self.device).detach().reshape(()),
                     value=torch.as_tensor(routing_meta["value"], device=self.device).detach().reshape(()),
                     reward=reward.reward.detach().reshape(()),
-                    done=torch.tensor(index + 1 == self.config.tier_ppo.rollout_steps, device=self.device),
+                    done=torch.ones((), dtype=torch.bool, device=self.device),
                     complexity_input=complexity_input,
                     complexity_spatial_shapes=complexity_spatial_shapes,
                     complexity_score=(complexity_targets[0].detach() if complexity_targets is not None else None),

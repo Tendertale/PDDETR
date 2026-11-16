@@ -169,8 +169,9 @@ def build_quality_table(
     充自己的延迟表，避免硬件差异污染精度基线。
     """
 
-    if dataset_protocol.get("batch_size") != 1:
-        raise ValueError("formal quality calibration requires batch_size=1")
+    protocol_batch = dataset_protocol.get("batch_size")
+    if isinstance(protocol_batch, bool) or not isinstance(protocol_batch, int) or protocol_batch < 1:
+        raise ValueError("formal quality calibration requires a positive integer batch_size")
     pairs: dict[PairKey, QualityMetrics] = {}
     for index, row in enumerate(rows):
         try:
@@ -219,7 +220,7 @@ def _configure_eval_args(
     model_args.dataset_dir = str(dataset_dir)
     model_args.coco_path = str(dataset_dir)
     model_args.device = str(device)
-    model_args.batch_size = 1
+    model_args.batch_size = int(args.batch_size)
     model_args.num_workers = args.num_workers
     model_args.square_resize_div_64 = args.square_resize_div_64
     model_args.eval_max_dets = args.eval_max_dets
@@ -234,7 +235,7 @@ def _build_quality_loader(model_args, resolution: int) -> tuple[DataLoader, Any,
     base_ds = get_coco_api_from_dataset(dataset_val)
     loader = DataLoader(
         dataset_val,
-        batch_size=1,
+        batch_size=int(model_args.batch_size),
         sampler=SequentialSampler(dataset_val),
         drop_last=False,
         collate_fn=utils.collate_fn,
@@ -292,9 +293,10 @@ def _evaluate_quality(
     for batch_index, (samples, targets) in enumerate(data_loader, start=1):
         batch_started_at, data_time = reporter.begin_batch()
         samples = samples.to(device)
-        if int(samples.tensors.shape[0]) != 1:
+        batch_size = int(samples.tensors.shape[0])
+        if batch_size < 1 or len(targets) != batch_size:
             raise ValueError(
-                f"formal quality calibration requires batch_size=1, got {samples.tensors.shape[0]}"
+                f"formal quality calibration batch mismatch: tensors={batch_size}, targets={len(targets)}"
             )
         if model_args.fp16_eval:
             samples.tensors = samples.tensors.half()
@@ -385,8 +387,14 @@ def run_quality_calibration(args: argparse.Namespace) -> dict[str, Any]:
 
     此处故意不测设备延迟，以保持质量标定与设备部署标定的职责边界清晰。
     """
-    if args.batch_size != 1:
-        raise ValueError(f"formal quality calibration requires batch_size=1, got {args.batch_size}")
+    if isinstance(args.batch_size, bool) or int(args.batch_size) < 1:
+        raise ValueError(
+            f"formal quality calibration requires a positive integer batch_size, got {args.batch_size}"
+        )
+    if not args.square_resize_div_64 and int(args.batch_size) > 1:
+        raise ValueError(
+            "batched quality calibration requires square_resize_div_64=True to avoid variable-size padding"
+        )
     dataset_dir = _resolve_path(args.dataset_dir)
     if not dataset_dir.exists():
         raise FileNotFoundError(f"dataset not found: {dataset_dir}")
@@ -540,7 +548,7 @@ def run_quality_calibration(args: argparse.Namespace) -> dict[str, Any]:
     dataset_protocol = {
         "dataset_file": dataset_file,
         "dataset_split": "val2017",
-        "batch_size": 1,
+        "batch_size": int(args.batch_size),
         "num_images": num_images,
         "sampler": "sequential",
         "criterion_enabled": False,
@@ -583,13 +591,13 @@ def run_quality_calibration(args: argparse.Namespace) -> dict[str, Any]:
     return report
 
 
-def _parse_batch_size_one(value: str) -> int:
+def _parse_positive_batch_size(value: str) -> int:
     try:
         batch_size = int(value)
     except ValueError as error:
         raise argparse.ArgumentTypeError("batch size must be an integer") from error
-    if batch_size != 1:
-        raise argparse.ArgumentTypeError("formal quality calibration requires batch_size=1")
+    if batch_size < 1:
+        raise argparse.ArgumentTypeError("batch size must be a positive integer")
     return batch_size
 
 
@@ -610,7 +618,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--query-grid-stride", type=int, default=1)
     parser.add_argument("--dec-layers", type=int, default=4)
     parser.add_argument("--device", type=str, default="cuda")
-    parser.add_argument("--batch-size", type=_parse_batch_size_one, default=1)
+    parser.add_argument("--batch-size", type=_parse_positive_batch_size, default=1)
     parser.add_argument("--num-workers", type=int, default=2)
     parser.add_argument("--eval-max-dets", type=int, default=100)
     parser.add_argument("--fp16-eval", action="store_true")

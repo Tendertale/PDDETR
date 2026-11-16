@@ -123,7 +123,8 @@ def load_dynamic_backbone_modules(
             raise ValueError(
                 f"compressed Encoder model_size mismatch: {model_size!r} != {expected_model_size!r}"
             )
-        load_compressed_encoder_checkpoint(artifact, unwrap_detector(wrapper), "cpu")
+        detector = unwrap_detector(wrapper)
+        load_compressed_encoder_checkpoint(artifact, detector, next(detector.parameters()).device)
         return DynamicBackboneLoadReport(
             artifact_path=artifact,
             artifact_sha256=sha256_file(artifact),

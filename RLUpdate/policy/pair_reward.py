@@ -60,8 +60,9 @@ def compute_pair_reward(
     task_delta = (selected_loss - reference_loss).clamp_min(0.0)
     quality_score = torch.exp(-task_delta / float(quality_temperature))
     latency_range = max(reference_latency_ms - fastest_latency_ms, 1e-12)
-    effective_selected_latency_ms = selected_latency_ms + routing_overhead_ms
-    latency_score_value = max(reference_latency_ms - effective_selected_latency_ms, 0.0) / latency_range
+    raw_saving_ms = max(reference_latency_ms - selected_latency_ms, 0.0)
+    effective_overhead_ms = min(routing_overhead_ms, 0.15 * raw_saving_ms)
+    latency_score_value = max(raw_saving_ms - effective_overhead_ms, 0.0) / latency_range
     latency_score = torch.full_like(task_delta, min(latency_score_value, 1.0))
     quality_violation = (task_delta - float(image_quality_tolerance)).clamp_min(0.0)
     reward = (

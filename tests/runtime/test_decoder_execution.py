@@ -64,9 +64,10 @@ def _sample(batch_size: int = 1) -> NestedTensor:
 def test_decoder_execution_validates_model_limits() -> None:
     execution = DecoderExecution(depth=2, query=128)
     execution.validate(max_depth=4, max_query=300, batch_size=1)
+    execution.validate(max_depth=4, max_query=300, batch_size=2)
 
-    with pytest.raises(ValueError, match="batch_size=1"):
-        execution.validate(max_depth=4, max_query=300, batch_size=2)
+    with pytest.raises(ValueError, match="batch_size"):
+        execution.validate(max_depth=4, max_query=300, batch_size=0)
     with pytest.raises(ValueError, match="depth"):
         DecoderExecution(depth=5, query=128).validate(4, 300, 1)
     with pytest.raises(ValueError, match="query"):
@@ -82,3 +83,20 @@ def test_lwdetr_executes_one_explicit_pair_in_one_transformer_call() -> None:
     assert output["pred_logits"].shape[1] == 128
     assert output["executed_depth"].item() == 2
     assert output["executed_query"].item() == 128
+
+
+def test_lwdetr_supports_batched_explicit_pair_while_dynamic_routing_stays_batch_one() -> None:
+    model, transformer = _model()
+
+    batched = model(_sample(batch_size=2), decoder_execution=DecoderExecution(depth=2, query=128))
+
+    assert transformer.calls == [(2, 128)]
+    assert batched["pred_logits"].shape == (2, 128, 3)
+
+    class _Controller:
+        def get_action(self, *args, **kwargs):
+            raise AssertionError("batch_size=2 dynamic routing must be rejected before controller")
+
+    model.set_pair_controller(_Controller())
+    with pytest.raises(ValueError, match="batch_size=1"):
+        model(_sample(batch_size=2))

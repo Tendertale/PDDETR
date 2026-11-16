@@ -74,6 +74,9 @@ class DecoderPipeline:
 
     @property
     def compressed_checkpoint(self) -> Path:
+        external = self.config.get("encoder", {}).get("external_checkpoint")
+        if external:
+            return Path(external)
         name = "stage2_dense_unrecovered.pth" if self.config.get("encoder", {}).get("smoke") else "stage2_dense_recovered.pth"
         return self.encoder_output_dir / "stage2" / name
 
@@ -136,6 +139,7 @@ class DecoderPipeline:
         enc = self.config["encoder"]
         derived = dict(_read(ROOT / enc["pipeline_config"]))
         derived["output_dir"] = str(self.encoder_output_dir)
+        derived.update(enc.get("config_overrides", {}))
         derived_path = self.configs / "encoder_pipeline_derived.json"
         if not self.dry_run:
             _write(derived_path, derived)
@@ -159,6 +163,7 @@ class DecoderPipeline:
             "--query-candidates", ",".join(str(n) for n in q["query_candidates"]),
             "--dec-layers", str(q.get("dec_layers", 4)),
             "--device", self.config["device"],
+            "--batch-size", str(q.get("batch_size", 1)),
             "--num-workers", str(q.get("num_workers", 2)),
             "--output-csv", str(self.root / "quality" / "quality_pairs.csv"),
             "--output-table", str(out_table),
@@ -268,6 +273,7 @@ class DecoderPipeline:
 
         from RLUpdate.catalog.serialization import load_action_catalog
         from RLUpdate.policy.ccm_factory import build_existing_ccm
+        from RLUpdate.policy.router import TierInferencePolicy
         from RLUpdate.policy.tier_agent import TierPPOAgent
         from RLUpdate.runtime.controller import TierPairController
         from RLUpdate.src.calibrate import _build_data_loader, _build_model, measure_router_overhead_ms
@@ -304,9 +310,10 @@ class DecoderPipeline:
             complexity_module=ccm,
             complexity_input_source=ccm_cfg.get("complexity_input_source", "flatten_token"),
         ).to(device).float().eval()
+        deploy_policy = TierInferencePolicy(agent.router).to(device).float().eval()
         catalog = load_action_catalog(self._catalog_path(ppo["training_catalog"]))
         controller = TierPairController(
-            agent=agent, catalog=catalog, route=ppo["routes"][0],
+            agent=deploy_policy, catalog=catalog, route=ppo["routes"][0],
             margin_threshold=float(ppo.get("margin_threshold", 0.15)),
         ).to(device).eval()
 
@@ -428,33 +435,66 @@ class DecoderPipeline:
         if self.dry_run:
             print("[pipeline] select: dry-run, skipped", flush=True)
             return
+        from RLUpdate.catalog.serialization import load_action_catalog
+
         eval_cfg = self.config["evaluation"]
+        cat_cfg = self.config.get("catalog", {})
+        default_drops = {"accuracy": 0.005, "balanced": 0.010, "latency": 0.030}
         selection: dict[str, Any] = {}
         selected_dir = self.root / "selected"
         for catalog_name in eval_cfg.get("catalogs") or self._available_catalogs():
-            if not self._catalog_path(catalog_name).is_file():
+            cat_path = self._catalog_path(catalog_name)
+            if not cat_path.is_file():
                 continue
+            catalog = load_action_catalog(cat_path)
+            ref_ap = max(float(p.ap) for p in catalog.pairs)
+            ref_lat_ms = max(float(p.latency_p50_ms) for p in catalog.pairs)
+            fast_lat_ms = min(float(p.latency_p50_ms) for p in catalog.pairs)
+            lat_span = max(ref_lat_ms - fast_lat_ms, 1e-6)
             for route in eval_cfg["routes"]:
-                best: dict[str, Any] | None = None
+                max_ap_drop = float(cat_cfg.get(f"{route}_max_ap_drop", default_drops.get(route, 0.010)))
+                all_cands: list[dict[str, Any]] = []
                 for tag, router in self._eval_candidates():
                     report_path = self._eval_output(tag, route, catalog_name)
                     if not report_path.is_file():
                         continue
                     report = _read(report_path)
-                    if best is None or float(report["coco_ap"]) > float(best["report"]["coco_ap"]):
-                        best = {"tag": tag, "router": str(router), "report": report}
-                if best is None:
+                    all_cands.append({"tag": tag, "router": str(router), "report": report})
+                if not all_cands:
                     continue
+                feasible = [
+                    c for c in all_cands
+                    if (ref_ap - float(c["report"]["coco_ap"])) <= (max_ap_drop + 1e-4)
+                ]
+                pool = feasible if feasible else all_cands
+
+                def _score(cand: dict[str, Any]) -> tuple[float, ...]:
+                    rep = cand["report"]
+                    ap = float(rep["coco_ap"])
+                    cat_lat = float(rep.get("catalog_pair_latency_weighted_p50_ms", ref_lat_ms))
+                    meas_lat = float(rep.get("measured_end_to_end_latency_p50_ms", ref_lat_ms))
+                    if route == "accuracy":
+                        return (round(ap, 4), -cat_lat, -meas_lat)
+                    if route == "latency":
+                        return (-round(cat_lat, 4), round(ap, 4), -meas_lat)
+                    ap_norm = max(1.0 - max(ref_ap - ap, 0.0) / max(max_ap_drop, 1e-6), 0.0)
+                    lat_norm = (ref_lat_ms - cat_lat) / lat_span
+                    return (round(0.5 * ap_norm + 0.5 * lat_norm, 6), round(ap, 4), -cat_lat)
+
+                best = max(pool, key=_score)
                 dest = selected_dir / f"router_{route}_{catalog_name}.pt"
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(best["router"], dest)
                 selection[f"{route}/{catalog_name}"] = {
                     "selected_tag": best["tag"],
+                    "selection_criterion": f"route_aware_{route} (max_ap_drop={max_ap_drop:.4f})",
                     "router": str(dest),
                     "coco_ap": best["report"]["coco_ap"],
                     "coco_ap50": best["report"]["coco_ap50"],
+                    "catalog_pair_latency_weighted_p50_ms": best["report"].get("catalog_pair_latency_weighted_p50_ms"),
                     "measured_p50_ms": best["report"]["measured_end_to_end_latency_p50_ms"],
                     "tier_distribution": best["report"]["tier_distribution"],
+                    "pair_distribution": best["report"].get("pair_distribution"),
                     "fallback_rate": best["report"]["fallback_rate"],
                 }
         _write(self.root / "selection_report.json", selection)
@@ -477,6 +517,7 @@ class DecoderPipeline:
                 _read(self.root / "router_overhead.json").get("routing_overhead_ms")
                 if (self.root / "router_overhead.json").is_file() else None
             ),
+            "latency_measurement_scope": "device_forward_plus_routing_only (excludes image decode, preprocess, H2D transfer, and postprocess)",
             "evaluation": {},
         }
         for report_path in sorted(self.eval_dir.glob("eval_*.json")):
@@ -484,6 +525,7 @@ class DecoderPipeline:
             payload["evaluation"][report_path.stem] = {
                 "coco_ap": report.get("coco_ap"),
                 "coco_ap50": report.get("coco_ap50"),
+                "catalog_pair_latency_weighted_p50_ms": report.get("catalog_pair_latency_weighted_p50_ms"),
                 "measured_p50_ms": report.get("measured_end_to_end_latency_p50_ms"),
                 "fallback_rate": report.get("fallback_rate"),
             }
@@ -493,21 +535,25 @@ class DecoderPipeline:
 
         lines = ["# Decoder pipeline report", ""]
         lines.append(f"- compressed encoder: `{self.compressed_checkpoint}`")
+        lines.append("- latency scope: `device_forward_plus_routing_only` (warmup=10, measure=100; excludes image IO, preprocess, H2D, postprocess)")
         for key, value in payload["evaluation"].items():
             lines.append(f"- {key}: AP={value.get('coco_ap')} AP50={value.get('coco_ap50')} "
-                         f"p50={value.get('measured_p50_ms')}ms fallback={value.get('fallback_rate')}")
+                         f"cat_p50={value.get('catalog_pair_latency_weighted_p50_ms')}ms "
+                         f"forward_p50={value.get('measured_p50_ms')}ms fallback={value.get('fallback_rate')}")
         if payload.get("selection"):
-            lines += ["", "## 部署候选（按实测 AP 选优）"]
+            lines += ["", "## 部署候选（按各 Route 精度约束与延迟效用选优）"]
             for key, value in payload["selection"].items():
                 lines.append(f"- {key}: {value['selected_tag']} AP={value.get('coco_ap')} "
-                             f"p50={value.get('measured_p50_ms')}ms")
+                             f"cat_p50={value.get('catalog_pair_latency_weighted_p50_ms')}ms "
+                             f"forward_p50={value.get('measured_p50_ms')}ms")
         (self.root / "pipeline_report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
         print("\n".join(lines), flush=True)
 
     # ------------------------------------------------------------- driver
     def steps(self) -> list[tuple[str, Callable[[], bool], Callable[[], None]]]:
         steps: list[tuple[str, Callable[[], bool], Callable[[], None]]] = []
-        if self.config.get("encoder", {}).get("enabled", True):
+        enc = self.config.get("encoder", {})
+        if enc.get("enabled", True) and not enc.get("external_checkpoint"):
             steps.append((
                 "encoder_pipeline",
                 lambda: self.compressed_checkpoint.is_file()
@@ -566,6 +612,8 @@ class DecoderPipeline:
             if done():
                 print(f"[pipeline] step {index}/{len(steps)} {name}: already done, skipped", flush=True)
                 status["steps"].setdefault(name, {"state": "done_existing"})
+                if status["steps"][name].get("state") in {"failed", "running"}:
+                    status["steps"][name] = {"state": "done_existing"}
                 continue
             print(f"[pipeline] step {index}/{len(steps)} {name}: start {time.strftime('%Y-%m-%d %H:%M:%S')}", flush=True)
             status["steps"][name] = {"state": "running", "started": time.strftime("%Y-%m-%d %H:%M:%S")}
