@@ -1,5 +1,23 @@
 # 当前任务
 
+## 正在执行：2026-11-13 服务器完整训练与监控
+
+- 服务器：`ssh ardeonwork`；复用干净工作目录 `/home/ardeon/ComputerVision/PMDETR-2Prune-Pi5`，分支 `2Prune-Pi5`，启动提交 `4c436d996529b028dd69d878101ec932f80a579b`。原 `/home/ardeon/ComputerVision/PMDETR` 有旧修改，已保留。
+- 本机与服务器 `configs/decoder_pipeline_remote.json` 均已设置 `latency_tables[name=rpi5].required=false`，先完成服务器验证；12 步 dry-run 已通过。
+- 2026-11-13 00:07:36（Asia/Shanghai）在 tmux `pmdetr_decoder_20261113` 启动完整 decoder pipeline，Python `/home/ardeon/miniconda3/envs/rfrdp/bin/python`。断开 SSH 不影响训练。
+- 输出根 `/home/ardeon/ComputerVision/PMDETR_agent_runs/`：encoder `pipeline_v2_20261111`，decoder `decoder_v1_20261111`。decoder 下 `latest_run.log` 指向本次日志，`launch_pipeline.sh` 为启动脚本，进程退出后写 `last_exit_code.txt`；两侧 `pipeline_status.json` 为阶段状态依据。
+- 阶段二附加要求：压缩恢复 checkpoint 生成后，先完成 `--only quality_table latency_table_server` 所对应的两步，再继续 Catalog → CCM → PPO → 评估选优。完整命令已顺序包含两步，不启动重复 GPU 作业。
+- Watcher：用户同意使用当前可用的 `gpt-6-luna`（工具不支持 `gpt-6.1-luna`），只读、每半小时巡检；主智能体处理异常并按同一 pipeline 命令续跑。
+- Stage 1 已核实结果：恢复训练于 2026-11-13 14:23:53 完成（10 epochs，约 11.94 小时），`stage1/ap_after.json` 完整 COCO val2017 5000 张评估：baseline AP 54.7428077793，candidate AP 53.2770248390，下降 1.4657829403 AP 点（0–100 标度）；此前补偿 AP 48.7470653715 → 50.8303273193。`latency_stage1/latency_summary.md` 实测 encoder mean ms/img：b16 2.897→2.604、b32 3.093→2.833、b64 3.092→2.808。以上非最终 X4。
+- 最新进度（2026-11-14 03:47）：Stage 2 恢复训练于 03:43:54 完成（10 epochs，42081.6 秒）；`stage2/stage2_final_report.md` / `ap_after.json`：完整 val2017 X4 AP 51.9829608929，baseline 54.7428077793，下降 2.7598468864 AP 点；Stage 2 恢复前 AP 41.8376081180。`stage2_dense_recovered.pth` 已生成，当前 `latency_final` 自 03:45:48 运行中，尚无 FAILED。
+- `stage2/stage2_allocation.json`：`latency_gate.status=PASS`，MEASURED 候选/Stage1 比 b16=0.9424139447、b32=0.9383330991、b64=0.9298394411，三档均更快；但 `allocation_status=TARGET_UNREACHABLE`，不能把门禁通过解读为达成 target ratio=0.75。最终完整延迟报告与 decoder 下游产物仍待生成。
+- Encoder 全流程于 2026-11-14 04:39:37 完成。`pipeline_report.md`：最终 Encoder 相对source耗时比 b16=0.8434515049、b32=0.8397016279、b64=0.8034901454，target≤0.75 判定 `MISSED`；门禁 `PASS` 只表示相对Stage1更快。最终Encoder参数下降25.45%，X4 AP如上。报告已同步本机 `outputs/server_training_20261113/encoder/`；端到端 b32 耗时波动较大，不能将Encoder局部加速直接当作端到端加速。
+- 2026-11-14 04:39:42 decoder `quality_table` 失败：RFDETRMediumConfig 不接受 `cuda:0`（literal仅cpu/cuda/mps）。已将decoder配置顶层及server延迟entry的device改为 `cuda`（本机/服务器同步），04:46:45 同tmux启动脚本续跑，Encoder已跳过，质量标定首Pair d1_q128 正常推进。原始失败状态及日志保留 `decoder_v1_20261111/failures/20261114_043942/`，本机也已同步 `outputs/server_training_20261113/failures/20261114_043942/`；本次活动日志 `run_20261114_044645.log`（latest_run.log已指向它）。
+- 质量表于 05:08:36 完成（16 Pair×5000图），server延迟表于05:10:13完成（16 Pair）。随后Pi5缺表失败：本地配置曾恢复为required=true，05:16已重新改false并读取服务器JSON确认，续跑正确跳过。失败快照 `failures/20261114_051013/`。Catalog server 于05:16:55生成。
+- CCM 于05:17:10失败：`load_dynamic_backbone_modules` 的压缩分支硬编码CPU导致输入cuda/权重cpu。已修 `RLUpdate/src/trained_modules.py` 保持检测器原设备；真实Stage2检查点全参数在CUDA、576×576 backbone前向有限检查通过。同修 `scripts/run_decoder_pipeline.py` 续跑跳过已满足步骤时清除旧failed/running标记（保留completed记录）；本机该脚本已有其他外部修改，未覆盖服务器其他内容，仅同步本次状态修复。失败快照 `failures/20261114_051710/`。
+- 当前活动运行：05:19:22 同tmux续跑，`latest_run.log` → `run_20261114_051922.log`；`ccm_pretrain` 第1/50 epoch正常推进（7393 batch/epoch），loss有限；Pi5状态done_existing，前序Encoder/标定/Catalog均跳过。三次失败快照均已同步本机outputs。
+- Decoder 最终验收报告尚未生成。最终需读取 CCM best checkpoint/val loss、PPO reward/tier/pair 与 CCM 载入证据、decoder selection/pipeline 报告；任何 FAILED 保留报错原文及状态片段。
+
 
 ## 本轮目标与项目状态
 
