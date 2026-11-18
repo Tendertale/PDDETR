@@ -52,7 +52,14 @@ GROUP_SUBSTRINGS = {
     "projector": "/backbone/backbone.0/projector/",
     "decoder": "/transformer/",
 }
-CONST_PASSTHROUGH_OPS = {"Transpose", "Reshape"}
+CONST_PASSTHROUGH_OPS = {
+    "Transpose",
+    "Reshape",
+    "Squeeze",
+    "Unsqueeze",
+    "Tile",
+    "Expand",
+}
 ENCODER_ROLE_SUBSTRINGS = {
     "qkv": ("/attention/attention/query/", "/attention/attention/key/",
             "/attention/attention/value/"),
@@ -106,7 +113,7 @@ def select_calib_images(coco_root: Path, count: int, seed: int) -> list[Path]:
 
 def _is_constant_input(tensor_name: str, model: onnx.ModelProto) -> bool:
     """True when ``tensor_name`` is an initializer or produced from one
-    through constant passthrough ops (Transpose/Reshape)."""
+    through constant passthrough ops (data input only)."""
     inits = {i.name for i in model.graph.initializer}
     producers = {}
     for n in model.graph.node:
@@ -124,8 +131,11 @@ def _is_constant_input(tensor_name: str, model: onnx.ModelProto) -> bool:
         producer = producers.get(name)
         if producer is None:
             continue
+        if producer.op_type == "Constant":
+            return True
         if producer.op_type in CONST_PASSTHROUGH_OPS:
-            stack.extend(producer.input)
+            # Follow only the data input (input[0]), never shape/axes/repeats metadata.
+            stack.extend(producer.input[:1])
     return False
 
 

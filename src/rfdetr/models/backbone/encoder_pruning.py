@@ -10,6 +10,7 @@ from collections.abc import Mapping, Sequence
 
 import torch
 from torch import nn
+import torch.nn.functional as F
 from transformers.pytorch_utils import prune_linear_layer
 
 from rfdetr.models.backbone.dinov2_with_windowed_attn import (
@@ -233,6 +234,41 @@ def save_stage1_checkpoint(path: str, model: nn.Module, payload: Mapping[str, ob
     torch.save(record, path)
 
 
+def _align_position_embeddings(
+    state: Mapping[str, torch.Tensor],
+    backbone: WindowedDinov2WithRegistersBackbone,
+) -> Mapping[str, torch.Tensor]:
+    """Interpolate checkpoint position_embeddings if the target backbone uses a different grid."""
+    pos_key = "backbone.0.encoder.encoder.embeddings.position_embeddings"
+    if pos_key not in state:
+        return state
+    source = state[pos_key]
+    target = backbone.embeddings.position_embeddings
+    if source.shape == target.shape:
+        return state
+    if source.ndim != 3 or target.ndim != 3 or source.shape[0] != target.shape[0] or source.shape[2] != target.shape[2]:
+        raise ValueError(f"Incompatible position_embeddings shapes: {tuple(source.shape)} vs {tuple(target.shape)}")
+    src_patches = source.shape[1] - 1
+    dst_patches = target.shape[1] - 1
+    src_side = math.isqrt(src_patches)
+    dst_side = math.isqrt(dst_patches)
+    if src_side * src_side != src_patches or dst_side * dst_side != dst_patches:
+        raise ValueError(f"Non-square position_embeddings grid: {src_patches} vs {dst_patches}")
+    cls_tok = source[:, :1, :]
+    patch_tok = source[:, 1:, :].reshape(1, src_side, src_side, source.shape[2]).permute(0, 3, 1, 2)
+    patch_tok = F.interpolate(
+        patch_tok.to(dtype=torch.float32),
+        size=(dst_side, dst_side),
+        mode="bicubic",
+        align_corners=False,
+        antialias=True,
+    ).to(dtype=source.dtype)
+    patch_tok = patch_tok.permute(0, 2, 3, 1).reshape(1, dst_patches, source.shape[2])
+    aligned = dict(state)
+    aligned[pos_key] = torch.cat((cls_tok, patch_tok), dim=1)
+    return aligned
+
+
 def load_stage1_checkpoint(
     path: str,
     model: nn.Module,
@@ -296,7 +332,7 @@ def load_stage1_checkpoint(
                             for layer in dense_backbone.encoder.layer]
     if expected_head_indices is not None and list(expected_head_indices) != current_head_indices:
         raise ValueError("Stage 1 checkpoint changed original head indices")
-    model.load_state_dict(state, strict=True)
+    model.load_state_dict(_align_position_embeddings(state, backbone), strict=True)
     model.to(device).eval()
     return model, payload
 
@@ -538,7 +574,7 @@ def load_stage2_checkpoint(
             saved = saved_folds.get(str(block), saved_folds.get(block))
             if saved is None or abs(float(saved) - factor) > 1e-6:
                 raise ValueError(f"Stage 2 checkpoint fold factor differs at block {block}")
-    model.load_state_dict(state, strict=True)
+    model.load_state_dict(_align_position_embeddings(state, backbone), strict=True)
     model.to(device).eval()
     return model, payload
 

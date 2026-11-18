@@ -81,6 +81,7 @@ from run_encoder_stage1 import (
     evaluate_before,
     evaluate_epochs,
     read_json,
+    validate_supported_resolution,
 )
 from run_encoder_pruning_probe import dataset as evaluation_dataset
 from run_encoder_pruning_probe import report, write_json
@@ -127,8 +128,7 @@ def _validate_stage2_config(config: Mapping[str, Any], action: str) -> None:
             or model.get("prune_v") is not True or model.get("preserve_four_outputs") is not True
             or model.get("preserve_projector") is not True or model.get("preserve_decoder") is not True):
         raise ValueError("Stage 2 supports fixed-head RF-DETR Medium / DINOv2 Small QK/V pruning")
-    if int(model["resolution"]) != 576:
-        raise ValueError("The RF-DETR Medium Stage 2 contract uses resolution=576")
+    validate_supported_resolution(model["resolution"])
     runtime = config["runtime"]
     if runtime["precision"] != "FP32":
         raise ValueError("Stage 2 currently requires precision=FP32")
@@ -212,6 +212,10 @@ def _validate_stage2_config(config: Mapping[str, Any], action: str) -> None:
                 or not math.isfinite(float(config["teacher"]["feature_eps"]))
                 or float(config["teacher"]["feature_eps"]) <= 0):
             raise ValueError("Stage 2 uses the frozen source detector as an eval/no_grad teacher")
+        if config["teacher"].get("resolution") is not None:
+            t_res = validate_supported_resolution(config["teacher"]["resolution"])
+            if t_res < int(config["model"]["resolution"]):
+                raise ValueError("teacher.resolution must be >= model.resolution")
         calibration = config["calibration"]
         if (type(calibration["images"]) is not int or calibration["images"] < 2
                 or int(calibration["batch_size_activations"]) < 1
@@ -285,6 +289,10 @@ def _validate_stage2_config(config: Mapping[str, Any], action: str) -> None:
                 or not math.isfinite(float(config["teacher"]["feature_eps"]))
                 or float(config["teacher"]["feature_eps"]) <= 0):
             raise ValueError("Stage 2 uses the frozen source detector as an eval/no_grad teacher")
+        if config["teacher"].get("resolution") is not None:
+            t_res = validate_supported_resolution(config["teacher"]["resolution"])
+            if t_res < int(config["model"]["resolution"]):
+                raise ValueError("teacher.resolution must be >= model.resolution")
         if config["training_data"]["split"] != "train2017":
             raise ValueError("Stage 2 recovery uses the full train2017 data stream")
         if (config["training_data"].get("shuffle") is not True
@@ -300,6 +308,9 @@ def _validate_stage2_config(config: Mapping[str, Any], action: str) -> None:
         if (config["recovery"].get("resume_from_epoch") is not None
                 and int(config["recovery"]["resume_from_epoch"]) < 1):
             raise ValueError("recovery.resume_from_epoch must be a positive epoch number")
+        if (config["recovery"].get("init_checkpoint") is not None
+                and not str(config["recovery"]["init_checkpoint"]).strip()):
+            raise ValueError("recovery.init_checkpoint must be a non-empty checkpoint path when set")
         scope = config["recovery"].get("trainable_scope", "encoder_only")
         if (int(config["recovery"]["epochs"]) < 1 or int(config["recovery"]["batch_size"]) < 1
                 or int(config["recovery"]["grad_accum_steps"]) < 1
@@ -340,6 +351,8 @@ def _validate_allocation_extras(allocation: Mapping[str, Any]) -> None:
     """Optional allocate-time flags shared by v1 and v2 validation."""
     if "couple_qk_v" in allocation and type(allocation["couple_qk_v"]) is not bool:
         raise ValueError("allocation.couple_qk_v must be a boolean")
+    if "external_lut" in allocation and type(allocation["external_lut"]) is not bool:
+        raise ValueError("allocation.external_lut must be a boolean")
     gate = allocation.get("latency_gate")
     if gate is not None:
         if not isinstance(gate, Mapping) or type(gate.get("enabled")) is not bool:
@@ -375,11 +388,12 @@ def _load_stage1_start(config: Mapping[str, Any], device: torch.device):
 def _attn_lut_context(config: Mapping[str, Any], device: torch.device,
                       mlp_widths: Sequence[int], batch: int | None = None) -> dict[str, Any]:
     runtime = config["runtime"]
-    profile = config["lut_profile_attention"]
+    profile = config.get("lut_profile_attention") or {}
     batch = int(profile["batch_size"]) if batch is None else int(batch)
+    resolution = int(config["model"]["resolution"])
     return {
         "device": runtime["device"],
-        "input_shape": [batch, 3, 576, 576],
+        "input_shape": [batch, 3, resolution, resolution],
         "batch_size": batch,
         "precision": runtime["precision"],
         "allow_tf32": bool(runtime["allow_tf32"]),
@@ -390,6 +404,42 @@ def _attn_lut_context(config: Mapping[str, Any], device: torch.device,
         "device_name": _device_name(device),
         "device_index": device.index if device.type == "cuda" else None,
     }
+
+
+def _validate_external_lut(
+    lut: AttentionWidthLatencyLUT,
+    config: Mapping[str, Any],
+    mlp_widths: Sequence[int],
+    widths: Sequence[int],
+) -> None:
+    """Validate an external-hardware LUT (e.g. Raspberry Pi 5 INT8 ORT-CPU)."""
+    ctx = lut.context
+    resolution = int(config["model"]["resolution"])
+    if ctx.get("resolution") is not None and int(ctx["resolution"]) != resolution:
+        raise ValueError(
+            f"External LUT resolution={ctx.get('resolution')} differs from model.resolution={resolution}"
+        )
+    shape = ctx.get("input_shape")
+    if isinstance(shape, Sequence) and not isinstance(shape, (str, bytes)) and len(shape) == 4:
+        if int(shape[1]) == 3:
+            hw = (int(shape[2]), int(shape[3]))
+        elif int(shape[3]) == 3:
+            hw = (int(shape[1]), int(shape[2]))
+        else:
+            hw = None
+        if hw is not None and hw != (resolution, resolution):
+            raise ValueError(
+                f"External LUT input_shape={list(shape)} differs from model.resolution={resolution}"
+            )
+    fingerprint = ctx.get("structure_fingerprint")
+    if fingerprint is not None and [int(w) for w in fingerprint] != [int(w) for w in mlp_widths]:
+        raise ValueError(
+            f"External LUT structure_fingerprint={fingerprint} differs from Stage 1 MLP widths {list(mlp_widths)}"
+        )
+    for block in range(12):
+        for kind in ("qk", "v"):
+            for width in widths:
+                lut.value(block, kind, int(width), "mean_ms")
 
 
 def _attn_widths(profile: Mapping[str, Any]) -> list[int]:
@@ -826,6 +876,7 @@ def calibrate(config: Mapping[str, Any]) -> Path:
     record = {
         "stage1_checkpoint": str(Path(config["stage1_checkpoint"]).resolve()),
         "stage1_recovery_epochs_completed": start_payload.get("recovery_epochs_completed"),
+        "resolution": int(config["model"]["resolution"]),
         "mlp_widths": mlp_widths,
         "calibration": dict(config["calibration"]),
         "scoring": dict(config["scoring"]),
@@ -994,6 +1045,14 @@ def allocate(config: Mapping[str, Any]) -> Path:
         config, device)
     v2 = config.get("pipeline_version") == 2
     rebudget = None
+    allocation_cfg = config["allocation"]
+    external_lut = bool(allocation_cfg.get("external_lut", False))
+    original_attn_width = int(backbone.encoder.layer[0].attention.attention.qk_head_size)
+    lut_widths = list(range(
+        original_attn_width,
+        int(allocation_cfg["min_qk_width"]) - 1,
+        -int(allocation_cfg["group_channels_per_head"]),
+    ))
     if v2:
         lut_path = Path(str(config["attention_lut_path"]))
         luts = {}
@@ -1002,11 +1061,13 @@ def allocate(config: Mapping[str, Any]) -> Path:
             if not path.is_file():
                 raise FileNotFoundError(f"Attention width LUT does not exist: {path}")
             luts[batch] = AttentionWidthLatencyLUT.load(path)
-            luts[batch].validate_context(_attn_lut_context(config, device, mlp_widths, batch),
-                                         _device_name(device))
+            if external_lut:
+                _validate_external_lut(luts[batch], config, mlp_widths, lut_widths)
+            else:
+                luts[batch].validate_context(_attn_lut_context(config, device, mlp_widths, batch),
+                                             _device_name(device))
         lut = luts[max(luts)]
         latency = read_json(config["allocation"]["x2_latency_report"])["summary"]
-        allocation_cfg = config["allocation"]
 
         def measured(label: str) -> dict[int, float]:
             return {b: float(latency[label][f"encoder_forward:b{b}"]["across_rounds"]["mean_ms"])
@@ -1026,7 +1087,10 @@ def allocate(config: Mapping[str, Any]) -> Path:
         if not lut_path.is_file():
             raise FileNotFoundError(f"Attention width LUT does not exist: {lut_path}")
         lut = AttentionWidthLatencyLUT.load(lut_path)
-        lut.validate_context(_attn_lut_context(config, device, mlp_widths), _device_name(device))
+        if external_lut:
+            _validate_external_lut(lut, config, mlp_widths, lut_widths)
+        else:
+            lut.validate_context(_attn_lut_context(config, device, mlp_widths), _device_name(device))
     scores_path = output / "stage2_scores.json"
     if not scores_path.is_file():
         raise FileNotFoundError(f"Stage 2 scores do not exist: {scores_path}")
@@ -1037,6 +1101,9 @@ def allocate(config: Mapping[str, Any]) -> Path:
         raise ValueError("stage2_scores.json was calibrated from a different Stage 1 recovery epoch")
     if scores.get("mlp_widths") != mlp_widths:
         raise ValueError("stage2_scores.json MLP widths differ from the Stage 1 checkpoint")
+    if ("resolution" in scores
+            and int(scores["resolution"]) != int(config["model"]["resolution"])):
+        raise ValueError("stage2_scores.json was calibrated at a different resolution")
     layers = scores["layers"]
     heads = len(layers[0]["qk_order"])
     original = len(layers[0]["qk_order"][0])
@@ -1139,6 +1206,7 @@ def allocate(config: Mapping[str, Any]) -> Path:
     record = {
         "stage1_checkpoint": str(Path(config["stage1_checkpoint"]).resolve()),
         "stage1_recovery_epochs_completed": start_payload.get("recovery_epochs_completed"),
+        "resolution": int(config["model"]["resolution"]),
         "lut_path": str(lut_path.resolve()),
         "lut_context": lut.context,
         "plan_choice": choice,
@@ -1280,6 +1348,9 @@ def densify(config: Mapping[str, Any], device: torch.device | None = None) -> Pa
         _load_stage1_start(config, device)
     if allocation.get("stage1_recovery_epochs_completed") != start_payload.get("recovery_epochs_completed"):
         raise ValueError("Stage 2 allocation was computed from a different Stage 1 recovery epoch")
+    if ("resolution" in allocation
+            and int(allocation["resolution"]) != int(config["model"]["resolution"])):
+        raise ValueError("Stage 2 allocation was computed at a different resolution")
     masked = copy.deepcopy(reference)
     masked_bb = masked.backbone[0].encoder.encoder
     _zero_attention_channels(masked_bb, stage2_plan)
@@ -1361,6 +1432,7 @@ def densify(config: Mapping[str, Any], device: torch.device | None = None) -> Pa
                        ["predicted_mean_ms"]},
         "per_layer_qk_width": structure["qk_widths"],
         "per_layer_v_width": structure["v_widths"],
+        "target_resolution": resolution,
         "lut_context": allocation.get("lut_context"),
         "scores_summary": scores_summary,
         "recovery_state": "unrecovered",
@@ -1427,6 +1499,8 @@ def _reuse_dense_checkpoint(config: Mapping[str, Any], path: Path,
     if (payload.get("stage1_checkpoint_path") != str(Path(config["stage1_checkpoint"]).resolve())
             or payload.get("stage2_plan") != allocation.get("stage2_plan")
             or payload.get("stage1_recovery_epochs_completed") != stage1_epoch
+            or ("target_resolution" in payload
+                and int(payload["target_resolution"]) != int(config["model"]["resolution"]))
             or payload.get("qk_scale_policy") != config["densify"]["qk_scale_policy"]
             or payload.get("source_checkpoint_path") != str(Path(config["model_checkpoint"]).resolve())):
         raise ValueError(f"{path.name} differs from the configured Stage 1 source or Stage 2 plan")
@@ -1443,13 +1517,43 @@ def run_all(config: Mapping[str, Any], config_path: Path) -> None:
     _model, _backbone, _args, start_payload, _budget, widths = _load_stage1_start(config, device)
     stage1_epoch = start_payload.get("recovery_epochs_completed")
     del _model
-    lut_path = Path(config["attention_lut_path"]) if config.get("attention_lut_path") \
-        else output / "attn_width_lut.json"
-    if not lut_path.is_file():
-        profile_attn_lut(config, config_path)
+    v2 = config.get("pipeline_version") == 2
+    external_lut = bool(config["allocation"].get("external_lut", False))
+    allocation_cfg = config["allocation"]
+    lut_widths = list(range(
+        64,
+        int(allocation_cfg["min_qk_width"]) - 1,
+        -int(allocation_cfg["group_channels_per_head"]),
+    ))
+    if v2:
+        batches = [int(b) for b in config["latency_context"]["batch_sizes"]]
+        lut_paths = [Path(str(config["attention_lut_path"]).format(batch=b)) for b in batches]
+        lut_path = lut_paths[-1]
+        if any(not p.is_file() for p in lut_paths):
+            if external_lut:
+                missing = [str(p) for p in lut_paths if not p.is_file()]
+                raise FileNotFoundError(f"External attention LUTs missing: {missing}")
+            profile_attn_lut(config, config_path)
+        else:
+            for batch, path in zip(batches, lut_paths):
+                lut = AttentionWidthLatencyLUT.load(path)
+                if external_lut:
+                    _validate_external_lut(lut, config, widths, lut_widths)
+                else:
+                    lut.validate_context(_attn_lut_context(config, device, widths, batch), _device_name(device))
     else:
-        AttentionWidthLatencyLUT.load(lut_path).validate_context(
-            _attn_lut_context(config, device, widths), _device_name(device))
+        lut_path = Path(config["attention_lut_path"]) if config.get("attention_lut_path") \
+            else output / "attn_width_lut.json"
+        if not lut_path.is_file():
+            if external_lut:
+                raise FileNotFoundError(f"External attention LUT missing: {lut_path}")
+            profile_attn_lut(config, config_path)
+        else:
+            lut = AttentionWidthLatencyLUT.load(lut_path)
+            if external_lut:
+                _validate_external_lut(lut, config, widths, lut_widths)
+            else:
+                lut.validate_context(_attn_lut_context(config, device, widths), _device_name(device))
     scores_path = output / "stage2_scores.json"
     if scores_path.is_file():
         scores = read_json(scores_path)

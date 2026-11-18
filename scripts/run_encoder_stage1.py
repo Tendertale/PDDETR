@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import copy
 from dataclasses import dataclass
+import inspect
 import json
 import math
 import platform
@@ -91,6 +92,22 @@ def _require(config: Mapping[str, Any], names: Sequence[str]) -> None:
     missing = [name for name in names if _value(config, name) is None]
     if missing:
         raise ValueError("Fill required config fields before this action: " + ", ".join(missing))
+
+
+SUPPORTED_RESOLUTIONS = frozenset({384, 448, 576})
+
+
+def validate_supported_resolution(resolution: Any, *, divisor: int = 32) -> int:
+    """Validate an encoder input resolution in {384, 448, 576} divisible by patch_size*num_windows."""
+    if isinstance(resolution, bool):
+        raise ValueError("model.resolution must be an integer in {384, 448, 576}")
+    value = int(resolution)
+    if value not in SUPPORTED_RESOLUTIONS or value % divisor != 0:
+        raise ValueError(
+            f"Unsupported model.resolution={value}; expected one of {sorted(SUPPORTED_RESOLUTIONS)} "
+            f"divisible by {divisor}"
+        )
+    return value
 
 
 def _normalize_action(value: str) -> str:
@@ -230,6 +247,13 @@ def _eval_batch_size(config: Mapping[str, Any]) -> int:
     return int(raw)
 
 
+def _measure_ap(model, args, data, count: int, device: torch.device, output: Path, label: str,
+                batch_size: int = 16) -> dict[str, Any]:
+    if "batch_size" in inspect.signature(measure_ap).parameters:
+        return measure_ap(model, args, data, count, device, output, label, batch_size=batch_size)
+    return measure_ap(model, args, data, count, device, output, label)
+
+
 def _validate_config(config: Mapping[str, Any], action: str) -> None:
     validate_wandb_config(config)
     if _is_v2(config) and _validate_config_v2(config, action):
@@ -259,7 +283,8 @@ def _validate_config(config: Mapping[str, Any], action: str) -> None:
             raise ValueError("Stage 1 LUT requires crossed point order and saved raw samples")
         context = config["budget"]["baseline_context"]
         runtime = config["runtime"]
-        if (context.get("device") != runtime["device"] or context.get("input_shape") != [1, 3, 576, 576]
+        resolution = validate_supported_resolution(config["model"]["resolution"])
+        if (context.get("device") != runtime["device"] or context.get("input_shape") != [1, 3, resolution, resolution]
                 or context.get("batch_size") != 1 or context.get("precision") != runtime["precision"]
                 or context.get("allow_tf32") != runtime["allow_tf32"]
                 or context.get("cudnn_benchmark") != runtime["cudnn_benchmark"]
@@ -280,8 +305,7 @@ def _validate_config(config: Mapping[str, Any], action: str) -> None:
             or model.get("prune_v") is not False or model.get("preserve_four_outputs") is not True
             or model.get("preserve_projector") is not True or model.get("preserve_decoder") is not True):
         raise ValueError("Stage 1 supports only fixed-head RF-DETR Medium / DINOv2 Small MLP pruning")
-    if int(model["resolution"]) != 576:
-        raise ValueError("The RF-DETR Medium Stage 1 contract uses resolution=576")
+    validate_supported_resolution(model["resolution"])
     runtime = config["runtime"]
     if runtime["precision"] != "FP32":
         raise ValueError("Stage 1 training/evaluation currently requires precision=FP32")
@@ -332,8 +356,9 @@ def _validate_config(config: Mapping[str, Any], action: str) -> None:
         context = config["budget"]["baseline_context"]
         if not isinstance(context, Mapping):
             raise ValueError("budget.baseline_context must be an object")
+        resolution = validate_supported_resolution(config["model"]["resolution"])
         if (context.get("device") != runtime["device"]
-                or context.get("input_shape") != [1, 3, 576, 576]
+                or context.get("input_shape") != [1, 3, resolution, resolution]
                 or context.get("batch_size") != 1
                 or context.get("precision") != runtime["precision"]
                 or context.get("allow_tf32") != runtime["allow_tf32"]
@@ -349,6 +374,10 @@ def _validate_config(config: Mapping[str, Any], action: str) -> None:
                 or not math.isfinite(float(config["teacher"]["feature_eps"]))
                 or float(config["teacher"]["feature_eps"]) <= 0):
             raise ValueError("Stage 1 uses the frozen source detector as an eval/no_grad four-tap teacher")
+        if config["teacher"].get("resolution") is not None:
+            t_res = validate_supported_resolution(config["teacher"]["resolution"])
+            if t_res < int(config["model"]["resolution"]):
+                raise ValueError("teacher.resolution must be >= model.resolution")
         budget_config = config["budget"]
         if not 0 < float(budget_config["target_latency_ratio"]) <= 1:
             raise ValueError("budget.target_latency_ratio must be in (0, 1]")
@@ -411,6 +440,10 @@ def _validate_config(config: Mapping[str, Any], action: str) -> None:
                 or not math.isfinite(float(config["teacher"]["feature_eps"]))
                 or float(config["teacher"]["feature_eps"]) <= 0):
             raise ValueError("Stage 1 uses the frozen source detector as an eval/no_grad four-tap teacher")
+        if config["teacher"].get("resolution") is not None:
+            t_res = validate_supported_resolution(config["teacher"]["resolution"])
+            if t_res < int(config["model"]["resolution"]):
+                raise ValueError("teacher.resolution must be >= model.resolution")
         if config["training_data"]["split"] != "train2017":
             raise ValueError("Stage 1 recovery uses the full train2017 data stream")
         if (config["training_data"].get("shuffle") is not True
@@ -426,6 +459,9 @@ def _validate_config(config: Mapping[str, Any], action: str) -> None:
         if (config["recovery"].get("resume_from_epoch") is not None
                 and int(config["recovery"]["resume_from_epoch"]) < 1):
             raise ValueError("recovery.resume_from_epoch must be a positive epoch number")
+        if (config["recovery"].get("init_checkpoint") is not None
+                and not str(config["recovery"]["init_checkpoint"]).strip()):
+            raise ValueError("recovery.init_checkpoint must be a non-empty checkpoint path when set")
         scope = config["recovery"].get("trainable_scope", "encoder_only")
         if (int(config["recovery"]["epochs"]) < 1 or int(config["recovery"]["batch_size"]) < 1
                 or int(config["recovery"]["grad_accum_steps"]) < 1
@@ -526,16 +562,22 @@ def _source_config(config: Mapping[str, Any], device: torch.device) -> dict[str,
     return json.loads(json.dumps(model_config, default=str))
 
 
-def _load_source(config: Mapping[str, Any], device: torch.device):
+def _load_source(config: Mapping[str, Any], device: torch.device,
+                 resolution: int | None = None):
     model, backbone, args, incompatible = load_detector(Path(config["model_checkpoint"]), device)
     if incompatible["missing"] or incompatible["unexpected"]:
         raise RuntimeError(
             "Source detector checkpoint is incomplete or incompatible: "
             f"missing={incompatible['missing'][:8]}, unexpected={incompatible['unexpected'][:8]}"
         )
-    if int(args.resolution) != int(config["model"]["resolution"]):
-        raise ValueError("Loaded detector resolution differs from the Stage 1 config")
+    if int(args.resolution) != 576:
+        raise ValueError("Loaded RF-DETR Medium source detector resolution must be 576")
+    divisor = int(args.patch_size) * int(args.num_windows)
+    raw_res = config["model"]["resolution"] if resolution is None else resolution
+    target_resolution = validate_supported_resolution(raw_res, divisor=divisor)
     assert_small_reference(backbone)
+    args.resolution = target_resolution
+    model.backbone[0].encoder.shape = (target_resolution, target_resolution)
     return model.to(device).eval(), backbone, args, incompatible
 
 
@@ -570,9 +612,10 @@ def _seed_worker(worker_id: int) -> None:
 
 
 def _train_loader(config: Mapping[str, Any], epochs: int, grad_accum_steps: int = 1,
-                  batch_size: int = 1):
+                  batch_size: int = 1, resolution: int | None = None):
     root = Path(config["coco_root"])
-    data = _coco_dataset(root, "train", int(config["model"]["resolution"]))
+    train_res = int(config["model"]["resolution"] if resolution is None else resolution)
+    data = _coco_dataset(root, "train", train_res)
     data_config = config["training_data"]
     seed = int(config.get("seed", 0))
     generator = torch.Generator().manual_seed(seed)
@@ -596,6 +639,27 @@ def _train_loader(config: Mapping[str, Any], epochs: int, grad_accum_steps: int 
     if len(loader) < 1 or epochs < 1 or grad_accum_steps < 1:
         raise ValueError("Training data, epochs, or gradient accumulation is empty")
     return loader, data, math.ceil(len(loader) / grad_accum_steps) * epochs
+
+
+def _scale_targets_for_resolution(targets: list[dict[str, Any]],
+                                  teacher_resolution: int,
+                                  student_resolution: int) -> list[dict[str, Any]]:
+    if teacher_resolution == student_resolution:
+        return targets
+    area_scale = (float(student_resolution) / float(teacher_resolution)) ** 2
+    scaled: list[dict[str, Any]] = []
+    for target in targets:
+        updated = dict(target)
+        if "size" in updated and torch.is_tensor(updated["size"]):
+            updated["size"] = torch.as_tensor(
+                [int(student_resolution), int(student_resolution)],
+                dtype=updated["size"].dtype,
+                device=updated["size"].device,
+            )
+        if "area" in updated and torch.is_tensor(updated["area"]):
+            updated["area"] = updated["area"] * area_scale
+        scaled.append(updated)
+    return scaled
 
 
 def _move_target(target: Mapping[str, Any], device: torch.device) -> dict[str, Any]:
@@ -657,10 +721,18 @@ def _feature_loss(student: Sequence[torch.Tensor], teacher: Sequence[torch.Tenso
         raise ValueError("Teacher and student must each expose four Encoder outputs")
     losses, plain_losses = [], []
     for index, (student_value, teacher_value) in enumerate(zip(student, teacher)):
-        if student_value.shape != teacher_value.shape:
-            raise ValueError(f"Teacher/student output shape differs at tap {index}")
         teacher_value = teacher_value.detach().float()
         student_value = student_value.float()
+        if teacher_value.shape[-2:] != student_value.shape[-2:]:
+            teacher_value = torch.nn.functional.interpolate(
+                teacher_value,
+                size=student_value.shape[-2:],
+                mode="bilinear",
+                align_corners=False,
+                antialias=True,
+            )
+        if student_value.shape != teacher_value.shape:
+            raise ValueError(f"Teacher/student output shape differs at tap {index}")
         plain = (student_value - teacher_value).square().mean() / (
             teacher_value.square().mean() + epsilon)
         plain_losses.append(plain)
@@ -1044,8 +1116,8 @@ def compensate_stage1(config: Mapping[str, Any]) -> dict[str, Any]:
     save_stage1_checkpoint(str(ls_path), student, ls_payload)
     val = evaluation_dataset(Path(config["coco_root"]), "val", resolution)
     print("[stage1/compensate] evaluating the compensated model on complete val2017", flush=True)
-    result = measure_ap(student, args, val, len(val), device, output, "stage1_unrecovered_ls",
-                        batch_size=_eval_batch_size(config))
+    result = _measure_ap(student, args, val, len(val), device, output, "stage1_unrecovered_ls",
+                         batch_size=_eval_batch_size(config))
     before = read_json(before_path)
     ap_pre = before["candidate_result"]["metrics"]["AP"]
     ap_ls = result["metrics"]["AP"]
@@ -1784,8 +1856,8 @@ def _baseline_ap(config: Mapping[str, Any], device: torch.device) -> dict[str, A
     data = evaluation_dataset(Path(config["coco_root"]), "val", int(args.resolution))
     if len(data) != 5000:
         raise ValueError(f"Expected complete COCO val2017 with 5,000 images, found {len(data)}")
-    result = measure_ap(model, args, data, len(data), device, output, "baseline",
-                        batch_size=_eval_batch_size(config))
+    result = _measure_ap(model, args, data, len(data), device, output, "baseline",
+                         batch_size=_eval_batch_size(config))
     record = {**expected, "result": result}
     write_json(path, record)
     del model
@@ -1805,14 +1877,15 @@ def evaluate_before(config: Mapping[str, Any], files: StageFiles = STAGE1_FILES,
     model, _backbone, args, payload = _load_dense_model(
         config, checkpoint, device, loader=files.loader)
     data = evaluation_dataset(Path(config["coco_root"]), "val", int(args.resolution))
-    result = measure_ap(model, args, data, len(data), device, output, "stage1_unrecovered",
-                        batch_size=_eval_batch_size(config))
+    result = _measure_ap(model, args, data, len(data), device, output, "stage1_unrecovered",
+                         batch_size=_eval_batch_size(config))
     baseline_ap = baseline["metrics"]["AP"]
     candidate_ap = result["metrics"]["AP"]
     drop = None if baseline_ap is None or candidate_ap is None else baseline_ap - candidate_ap
     record = {
         "source_checkpoint_path": str(Path(config["model_checkpoint"]).resolve()),
         "stage1_checkpoint": str(checkpoint.resolve()),
+        "resolution": int(config["model"]["resolution"]),
         "baseline": baseline,
         "candidate_result": result,
         "ap_drop_pp": drop,
@@ -1849,9 +1922,10 @@ def distill_stage1(config: Mapping[str, Any], files: StageFiles = STAGE1_FILES,
     output = Path(config["output_dir"])
     device, _seed = _configure_runtime(config)
     dense_path = output / files.dense_unrecovered
-    if not dense_path.is_file():
-        raise FileNotFoundError(f"Stage 1 dense checkpoint does not exist: {dense_path}")
     recovery = config["recovery"]
+    init_checkpoint = recovery.get("init_checkpoint")
+    if not dense_path.is_file() and init_checkpoint is None:
+        raise FileNotFoundError(f"Stage 1 dense checkpoint does not exist: {dense_path}")
     if recovery.get("freeze_structure") is not True:
         raise ValueError("Stage 1 recovery requires recovery.freeze_structure=true")
     if int(recovery["batch_size"]) < 1:
@@ -1874,10 +1948,31 @@ def distill_stage1(config: Mapping[str, Any], files: StageFiles = STAGE1_FILES,
         if payload.get("optimizer_state") is None:
             raise ValueError("Checkpoint holds no optimizer state; continuing it is a "
                              "warm restart, not a resume — start a new recovery output_dir")
+    elif init_checkpoint is not None:
+        init_path = Path(init_checkpoint)
+        if not init_path.is_file():
+            raise FileNotFoundError(f"Recovery init_checkpoint does not exist: {init_path}")
+        student, student_backbone, args, payload = _load_dense_model(
+            config, init_path, device, loader=files.loader)
     else:
         student, student_backbone, args, payload = _load_dense_model(
             config, dense_path, device, loader=files.loader)
-    teacher, teacher_backbone, _teacher_args, _teacher_info = _load_source(config, device)
+    if (payload.get("target_resolution") is not None
+            and int(payload["target_resolution"]) != int(config["model"]["resolution"])):
+        raise ValueError(
+            f"Checkpoint target_resolution={payload['target_resolution']} differs from "
+            f"config model.resolution={config['model']['resolution']}"
+        )
+    student_resolution = int(config["model"]["resolution"])
+    teacher_resolution = validate_supported_resolution(
+        config["teacher"].get("resolution") or student_resolution
+    )
+    if teacher_resolution < student_resolution:
+        raise ValueError(
+            f"teacher.resolution={teacher_resolution} must be >= model.resolution={student_resolution}"
+        )
+    teacher, teacher_backbone, _teacher_args, _teacher_info = _load_source(
+        config, device, resolution=teacher_resolution)
     for parameter in teacher.parameters():
         parameter.requires_grad_(False)
     teacher.eval()
@@ -1890,7 +1985,8 @@ def distill_stage1(config: Mapping[str, Any], files: StageFiles = STAGE1_FILES,
     epochs = int(recovery["epochs"])
     accumulation = int(recovery["grad_accum_steps"])
     loader, _train_data, updates_per_epoch = _train_loader(
-        config, epochs, accumulation, batch_size=int(recovery["batch_size"]))
+        config, epochs, accumulation, batch_size=int(recovery["batch_size"]),
+        resolution=teacher_resolution)
     cosine = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=max(1, updates_per_epoch), eta_min=0.0)
     warmup_steps = (int(recovery.get("warmup_steps", 0))
@@ -1993,27 +2089,41 @@ def distill_stage1(config: Mapping[str, Any], files: StageFiles = STAGE1_FILES,
                 epoch_batches = 0
                 progress.start_epoch(epoch + 1, epochs, len(loader))
                 for batch_index, (image, targets) in enumerate(loader, 1):
-                    image = image.to(device, non_blocking=True)
+                    teacher_image = image.to(device, non_blocking=True)
                     targets = [_move_target(target, device) for target in targets]
+                    if student_resolution != teacher_resolution:
+                        student_image = torch.nn.functional.interpolate(
+                            teacher_image,
+                            size=(student_resolution, student_resolution),
+                            mode="bilinear",
+                            align_corners=False,
+                            antialias=True,
+                        )
+                        student_targets = _scale_targets_for_resolution(
+                            targets, teacher_resolution, student_resolution
+                        )
+                    else:
+                        student_image = teacher_image
+                        student_targets = targets
                     teacher_outputs = None
                     with torch.no_grad():
                         if kd_enabled:
                             teacher_capture.pop("features", None)
-                            teacher_outputs = teacher(image)
+                            teacher_outputs = teacher(teacher_image)
                             teacher_features = teacher_capture.get("features")
                         else:
-                            teacher_features = _features(teacher_backbone(image))
+                            teacher_features = _features(teacher_backbone(teacher_image))
                     if teacher_features is None:
                         raise RuntimeError("Teacher Encoder forward hook did not capture four outputs")
                     capture.pop("features", None)
-                    outputs = student(image, targets)
-                    detection = _detector_loss(criterion, outputs, targets)
+                    outputs = student(student_image, student_targets)
+                    detection = _detector_loss(criterion, outputs, student_targets)
                     student_features = capture.get("features")
                     if student_features is None:
                         raise RuntimeError("Student Encoder forward hook did not capture four outputs")
                     feature, feature_plain = _feature_loss(
                         student_features, teacher_features, feature_epsilon,
-                        target=targets, fg_weight=fg_weight)
+                        target=student_targets, fg_weight=fg_weight)
                     loss = detection + lambda_feature * feature
                     pseudo = None
                     if kd_enabled:
@@ -2025,7 +2135,7 @@ def distill_stage1(config: Mapping[str, Any], files: StageFiles = STAGE1_FILES,
                         boxes_all = teacher_outputs["pred_boxes"][:, :num_queries]
                         scores, labels = logits.sigmoid().max(dim=-1)
                         pseudo_targets = []
-                        for batch_row in range(image.shape[0]):
+                        for batch_row in range(teacher_image.shape[0]):
                             top_scores, top_idx = scores[batch_row].topk(
                                 min(kd_max_pseudo, scores.shape[1]))
                             keep_mask = top_scores > kd_threshold
@@ -2163,8 +2273,8 @@ def evaluate_after(config: Mapping[str, Any], files: StageFiles = STAGE1_FILES,
         config, checkpoint, device, require_recovery_epochs=int(config["recovery"]["epochs"]),
         loader=files.loader)
     data = evaluation_dataset(Path(config["coco_root"]), "val", int(args.resolution))
-    result = measure_ap(model, args, data, len(data), device, output, "stage1_recovered",
-                        batch_size=_eval_batch_size(config))
+    result = _measure_ap(model, args, data, len(data), device, output, "stage1_recovered",
+                         batch_size=_eval_batch_size(config))
     baseline_ap = baseline["metrics"]["AP"]
     recovered_ap = result["metrics"]["AP"]
     drop = None if baseline_ap is None or recovered_ap is None else baseline_ap - recovered_ap
@@ -2178,6 +2288,7 @@ def evaluate_after(config: Mapping[str, Any], files: StageFiles = STAGE1_FILES,
     record = {
         "source_checkpoint_path": str(Path(config["model_checkpoint"]).resolve()),
         "stage1_checkpoint": str(checkpoint.resolve()),
+        "resolution": int(config["model"]["resolution"]),
         "baseline": baseline,
         "candidate_result": result,
         "ap_drop_pp": drop,
@@ -2219,15 +2330,16 @@ def evaluate_epochs(config: Mapping[str, Any], files: StageFiles = STAGE1_FILES,
             config, checkpoint, device, require_recovery_epochs=epoch, loader=files.loader)
         if data is None:
             data = evaluation_dataset(Path(config["coco_root"]), "val", int(args.resolution))
-        result = measure_ap(model, args, data, len(data), device, output,
-                            f"stage1_recovered_epoch_{epoch}",
-                            batch_size=_eval_batch_size(config))
+        result = _measure_ap(model, args, data, len(data), device, output,
+                             f"stage1_recovered_epoch_{epoch}",
+                             batch_size=_eval_batch_size(config))
         baseline_ap = baseline["metrics"]["AP"]
         epoch_ap = result["metrics"]["AP"]
         drop = None if baseline_ap is None or epoch_ap is None else baseline_ap - epoch_ap
         record = {
             "source_checkpoint_path": str(Path(config["model_checkpoint"]).resolve()),
             "stage1_checkpoint": str(checkpoint.resolve()),
+            "resolution": int(config["model"]["resolution"]),
             "baseline": baseline,
             "candidate_result": result,
             "ap_drop_pp": drop,

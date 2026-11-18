@@ -637,12 +637,13 @@ class WindowedDinov2WithRegistersLayer(nn.Module):
     ) -> Union[Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor]]:
         assert head_mask is None, "head_mask is not supported for windowed attention"
         assert not output_attentions, "output_attentions is not supported for windowed attention"
-        shortcut = hidden_states
         if run_full_attention:
-            # reshape x to remove windows
+            # Unwindow before shortcut/norm1 so ORT Attention fusion sees no Reshape inside residual.
             B, HW, C = hidden_states.shape
             num_windows_squared = self.num_windows**2
             hidden_states = hidden_states.view(B // num_windows_squared, num_windows_squared * HW, C)
+
+        shortcut = hidden_states
 
         self_attention_outputs = self.attention(
             self.norm1(hidden_states),  # in Dinov2WithRegisters, layernorm is applied before self-attention
@@ -650,13 +651,6 @@ class WindowedDinov2WithRegistersLayer(nn.Module):
             output_attentions=output_attentions,
         )
         attention_output = self_attention_outputs[0]
-
-        if run_full_attention:
-            # reshape x to add windows back
-            B, HW, C = hidden_states.shape
-            num_windows_squared = self.num_windows**2
-            # hidden_states = hidden_states.view(B * num_windows_squared, HW // num_windows_squared, C)
-            attention_output = attention_output.view(B * num_windows_squared, HW // num_windows_squared, C)
 
         attention_output = self.layer_scale1(attention_output)
         outputs = self_attention_outputs[1:]  # add self attentions if we output attention weights
@@ -671,6 +665,12 @@ class WindowedDinov2WithRegistersLayer(nn.Module):
 
         # second residual connection
         layer_output = self.drop_path(layer_output) + hidden_states
+
+        if run_full_attention:
+            # Re-window after both per-token MLP/residual steps finish.
+            B, HW, C = layer_output.shape
+            num_windows_squared = self.num_windows**2
+            layer_output = layer_output.view(B * num_windows_squared, HW // num_windows_squared, C)
 
         outputs = (layer_output,) + outputs
 
