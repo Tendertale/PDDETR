@@ -55,6 +55,10 @@ def main() -> None:
             entry = {"name": spec["name"], "res": int(spec["res"]),
                      "num_select": int(spec["num_select"]),
                      "precision": spec["precision"]}
+            for opt_key in ("group", "baseline", "nano_ref", "notes"):
+                if spec.get(opt_key) is not None:
+                    entry[opt_key] = spec[opt_key]
+
             shutil.copy2(src_dir / spec["onnx"], dst_dir / "model.onnx")
             entry["onnx"] = f"models/{spec['name']}/model.onnx"
             for extra, key in (("model_meta.json", None), ("quant_meta.json", None),
@@ -66,6 +70,35 @@ def main() -> None:
                     shutil.copy2(src, dst_dir / extra)
                     if key:
                         entry[key] = f"models/{spec['name']}/{extra}"
+
+            meta_path = src_dir / "model_meta.json"
+            if meta_path.exists():
+                meta = json.loads(meta_path.read_text())
+                for mkey in ("total_params", "encoder_params", "param_breakdown",
+                             "simplify", "fold_layerscale", "eager_attention"):
+                    if meta.get(mkey) is not None:
+                        entry[mkey] = meta[mkey]
+
+            for qname in ("quant_meta.json", "model.quant_meta.json"):
+                qpath = src_dir / qname
+                if qpath.exists():
+                    qmeta = json.loads(qpath.read_text())
+                    for qkey in ("variant", "size_reduction_pct", "vit_fusion",
+                                 "quantize_attention"):
+                        if qmeta.get(qkey) is not None:
+                            entry[qkey] = qmeta[qkey]
+                    break
+
+            ap_path = src_dir / "ap.json"
+            if ap_path.exists():
+                shutil.copy2(ap_path, dst_dir / "ap.json")
+                ap_data = json.loads(ap_path.read_text())
+                entry["ap"] = {
+                    k: ap_data[k]
+                    for k in ("AP", "AP50", "AP75", "images", "res")
+                    if k in ap_data
+                }
+
             models_json["models"].append(entry)
             print(f"[bundle] added {spec['name']}", flush=True)
 

@@ -15,8 +15,12 @@ Outputs bench_summary.json + bench_summary.md in --out.
 from __future__ import annotations
 
 import argparse
+from collections import Counter, defaultdict
+import csv
 import gc
+import io
 import json
+import multiprocessing as mp
 import os
 import statistics
 import subprocess
@@ -27,9 +31,29 @@ from pathlib import Path
 THIS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(THIS_DIR))
 
+for _env_var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ.setdefault(_env_var, "1")
+
+import cv2
 import numpy as np
 
+cv2.setNumThreads(1)
+
 import edge_runtime
+
+try:
+    _INITIAL_AFFINITY = sorted(os.sched_getaffinity(0))
+except (AttributeError, OSError):
+    _INITIAL_AFFINITY = None
+
+
+def _resolve_thread_cores(threads: int, worker_cores):
+    """Pin ORT to ``worker_cores[:threads]`` while it fits; else reset to initial full mask."""
+    if worker_cores and int(threads) <= len(worker_cores):
+        return list(worker_cores[: int(threads)])
+    if _INITIAL_AFFINITY is not None:
+        edge_runtime.pin_process(_INITIAL_AFFINITY)
+    return None
 
 SCORE_THRESHOLD = 0.3
 IOU_THRESHOLD = 0.99
@@ -65,6 +89,13 @@ def _peak_rss_kb():
     return int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
 
 
+def _read_int(path: Path):
+    try:
+        return int(path.read_text().strip())
+    except (OSError, ValueError):
+        return None
+
+
 def _soc_status():
     def _cmd(argv):
         try:
@@ -74,22 +105,50 @@ def _soc_status():
             return None
 
     temp_raw = _cmd(["vcgencmd", "measure_temp"])
-    temp = None
+    temp, temp_source = None, None
     if temp_raw and "=" in temp_raw:
         try:
             temp = float(temp_raw.split("=", 1)[1].split("'")[0])
+            temp_source = "vcgencmd"
         except ValueError:
             temp = None
-    freq = None
-    try:
-        freq = int(Path(
-            "/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq").read_text().strip())
-    except (OSError, ValueError):
-        pass
+    if temp is None:
+        tz = _read_int(Path("/sys/class/thermal/thermal_zone0/temp"))
+        if tz is not None:
+            temp = round(tz / 1000.0, 2)
+            temp_source = "thermal_zone0"
+
+    freq = _read_int(Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq"))
+    cpu_freqs = {}
+    cpu_root = Path("/sys/devices/system/cpu")
+    if cpu_root.is_dir():
+        for p in sorted(cpu_root.glob("cpu[0-9]*/cpufreq/scaling_cur_freq")):
+            val = _read_int(p)
+            if val is not None:
+                cpu_freqs[p.parents[1].name] = val
+
+    governor = None
+    for gov_path in (
+        Path("/sys/devices/system/cpu/cpufreq/policy0/scaling_governor"),
+        Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"),
+    ):
+        try:
+            governor = gov_path.read_text().strip()
+            break
+        except OSError:
+            pass
+
+    throttled = _cmd(["vcgencmd", "get_throttled"])
+    vcio_path = Path("/dev/vcio")
+    vcio_readable = os.access(vcio_path, os.R_OK) if vcio_path.exists() else None
     return {
         "temp_c": temp,
-        "throttled": _cmd(["vcgencmd", "get_throttled"]),
+        "temp_source": temp_source,
+        "throttled": throttled,
+        "vcio_readable": vcio_readable,
         "cpu0_freq_khz": freq,
+        "cpu_freqs_khz": cpu_freqs or None,
+        "governor": governor,
     }
 
 
@@ -132,24 +191,37 @@ def _consistency(session, refs_path):
         ort_logits.append(logits[0])
     ort_boxes = np.stack(ort_boxes)
     ort_logits = np.stack(ort_logits)
-    total_matched = total_checked = 0
+    thresholds = (IOU_THRESHOLD, 0.75, 0.50)
+    matched_counts = {t: 0 for t in thresholds}
+    total_checked = 0
     for i in range(inputs.shape[0]):
         ref_labels, ref_xyxy, ref_scores = _top_dets(
             ref_boxes[i:i + 1], ref_logits[i:i + 1], 100)
         ort_labels, ort_xyxy, _ = _top_dets(
             ort_boxes[i:i + 1], ort_logits[i:i + 1], 100)
         keep = ref_scores > SCORE_THRESHOLD
-        checked = int(keep.sum())
-        matched = sum(
-            1 for label, box in zip(ref_labels[keep], ref_xyxy[keep])
-            if (ort_labels == label).any()
-            and _iou_xyxy(box, ort_xyxy[ort_labels == label]).max() > IOU_THRESHOLD)
-        total_matched += matched
-        total_checked += checked
+        total_checked += int(keep.sum())
+        for label, box in zip(ref_labels[keep], ref_xyxy[keep]):
+            same = ort_labels == label
+            if not same.any():
+                continue
+            max_iou = float(_iou_xyxy(box, ort_xyxy[same]).max())
+            for thresh in thresholds:
+                if max_iou > thresh:
+                    matched_counts[thresh] += 1
+    r_flat = ref_logits.reshape(-1).astype(np.float64)
+    o_flat = ort_logits.reshape(-1).astype(np.float64)
+    logits_r = (
+        float(np.corrcoef(r_flat, o_flat)[0, 1])
+        if np.std(r_flat) > 0 and np.std(o_flat) > 0 else 1.0
+    )
     return {
         "boxes_max_abs_diff": float(np.abs(ref_boxes - ort_boxes).max()),
         "logits_max_abs_diff": float(np.abs(ref_logits - ort_logits).max()),
-        "match_rate_overall": (total_matched / total_checked) if total_checked else 1.0,
+        "logits_pearson_r": logits_r,
+        "match_rate_overall": (matched_counts[IOU_THRESHOLD] / total_checked) if total_checked else 1.0,
+        "match_rate_iou75": (matched_counts[0.75] / total_checked) if total_checked else 1.0,
+        "match_rate_iou50": (matched_counts[0.50] / total_checked) if total_checked else 1.0,
         "checked": total_checked,
     }
 
@@ -231,6 +303,8 @@ def _e2e_pipelined(paths, res, num_select, onnx_path, mode, threads, reader_core
         prefetch_core = reader_core
     elif mode in ("shared4", "shared4_nospin"):
         resolved_workers = sorted(int(c) for c in worker_cores) if worker_cores else None
+        if resolved_workers is None and _INITIAL_AFFINITY is not None:
+            edge_runtime.pin_process(_INITIAL_AFFINITY)
         ort_threads = int(threads)
         spinning = mode == "shared4"
         prefetch_core = None
@@ -257,6 +331,8 @@ def _e2e_pipelined(paths, res, num_select, onnx_path, mode, threads, reader_core
     wall_ms = (time.perf_counter() - started_all) * 1000
     per_image = [e2e[i] - e2e[i - 1] for i in range(1, len(e2e))]
     del session
+    if _INITIAL_AFFINITY is not None:
+        edge_runtime.pin_process(_INITIAL_AFFINITY)
     return {
         "images": count,
         "pipeline_mode": mode,
@@ -268,6 +344,162 @@ def _e2e_pipelined(paths, res, num_select, onnx_path, mode, threads, reader_core
         "forward_plus_post": _stats(run),
         "per_image_interval": _stats(per_image) if per_image else None,
     }
+
+
+def _parse_kv(spec: str | None) -> dict[str, str]:
+    if not spec:
+        return {}
+    out: dict[str, str] = {}
+    for item in spec.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if "=" not in item:
+            raise ValueError(f"expected key=value in --extra-config, got {item!r}")
+        k, v = item.split("=", 1)
+        out[k.strip()] = v.strip()
+    return out
+
+
+def _node_group(name: str) -> str:
+    if "/backbone/backbone.0/encoder/" in name:
+        return "encoder_vit"
+    if "/backbone/backbone.0/projector/" in name:
+        return "encoder_projector"
+    if "/transformer/decoder/" in name:
+        return "decoder_layers"
+    if "/transformer/" in name:
+        return "decoder_two_stage"
+    return "other"
+
+
+def _decoder_subop(name: str, op_name: str) -> str:
+    if "self_attn" in name:
+        return "self_attn"
+    if "cross_attn" in name:
+        return "cross_attn_gridsample" if op_name == "GridSample" else "cross_attn_other"
+    if "/linear1/" in name or "/linear2/" in name:
+        return "ffn"
+    if "ref_point_head" in name:
+        return "ref_point_head"
+    return "other"
+
+
+def _optional_onnx_op_histogram(onnx_path: Path) -> dict[str, int] | None:
+    try:
+        import onnx
+    except ImportError:
+        return None
+    if not onnx_path.is_file():
+        return None
+    model = onnx.load(str(onnx_path), load_external_data=False)
+    return dict(sorted(Counter(n.op_type for n in model.graph.node).items()))
+
+
+def _summarize_profile(prof_path: Path, total_runs: int) -> dict:
+    events = json.loads(prof_path.read_text(encoding="utf-8"))
+    by_op_dur: dict[str, float] = defaultdict(float)
+    by_op_cnt: Counter = Counter()
+    by_group_dur: dict[str, float] = defaultdict(float)
+    dec_sub_dur: dict[str, float] = defaultdict(float)
+    by_node_dur: dict[str, float] = defaultdict(float)
+    node_ops: dict[str, str] = {}
+    total_dur = 0.0
+
+    for ev in events:
+        if not isinstance(ev, dict) or str(ev.get("cat", "")).lower() != "node":
+            continue
+        raw_name = str(ev.get("name", ""))
+        if not raw_name.endswith("_kernel_time"):
+            continue
+        node_name = raw_name[: -len("_kernel_time")]
+        op_name = str((ev.get("args") or {}).get("op_name") or "?")
+        dur = float(ev.get("dur", 0.0))
+        total_dur += dur
+        by_op_dur[op_name] += dur
+        by_op_cnt[op_name] += 1
+        group = _node_group(node_name)
+        by_group_dur[group] += dur
+        if group == "decoder_layers":
+            dec_sub_dur[_decoder_subop(node_name, op_name)] += dur
+        by_node_dur[node_name] += dur
+        node_ops[node_name] = op_name
+
+    denom = total_dur if total_dur > 0 else 1.0
+    runs = max(1, int(total_runs))
+    by_op = [
+        {
+            "op": op,
+            "share": dur / denom,
+            "ms_per_run": dur / 1000.0 / runs,
+            "executed_nodes_per_run": round(by_op_cnt[op] / runs, 2),
+        }
+        for op, dur in sorted(by_op_dur.items(), key=lambda kv: -kv[1])
+    ]
+    by_group = {
+        grp: {"share": dur / denom, "ms_per_run": dur / 1000.0 / runs}
+        for grp, dur in sorted(by_group_dur.items(), key=lambda kv: -kv[1])
+    }
+    dec_denom = by_group_dur.get("decoder_layers", 0.0) or 1.0
+    decoder_subops = {
+        sub: {
+            "share_of_total": dur / denom,
+            "share_of_decoder_layers": dur / dec_denom,
+            "ms_per_run": dur / 1000.0 / runs,
+        }
+        for sub, dur in sorted(dec_sub_dur.items(), key=lambda kv: -kv[1])
+    }
+    top_nodes = [
+        {
+            "node": node,
+            "op": node_ops.get(node, "?"),
+            "share": dur / denom,
+            "ms_per_run": dur / 1000.0 / runs,
+        }
+        for node, dur in sorted(by_node_dur.items(), key=lambda kv: -kv[1])[:15]
+    ]
+    return {
+        "total_kernel_ms_per_run": total_dur / 1000.0 / runs,
+        "by_op": by_op[:25],
+        "by_group": by_group,
+        "decoder_subops": decoder_subops,
+        "top_nodes": top_nodes,
+    }
+
+
+def _profile_run(onnx_path: str, image_u8: np.ndarray, threads: int,
+                 spinning: bool, worker_cores, warmup: int, iters: int,
+                 out_dir: Path, name: str, extra_config: dict | None,
+                 provider: str, keep_trace: bool) -> dict:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    opt_path = out_dir / f"opt_{name}_t{threads}.onnx"
+    prof_prefix = out_dir / f"ortprof_{name}_t{threads}"
+    session = edge_runtime.make_session(
+        onnx_path,
+        threads=threads,
+        spinning=spinning,
+        worker_cores=worker_cores,
+        optimized_cache=opt_path,
+        profile_prefix=prof_prefix,
+        extra_config=extra_config,
+        provider=provider,
+    )
+    fwd = _forward_bench(session, image_u8, warmup, iters)
+    prof_file = Path(session.end_profiling())
+    del session
+    gc.collect()
+    summary = _summarize_profile(prof_file, warmup + iters)
+    if not keep_trace:
+        prof_file.unlink(missing_ok=True)
+    else:
+        summary["trace_file"] = str(prof_file)
+    summary["threads"] = int(threads)
+    summary["forward"] = fwd
+    summary["optimized_onnx"] = str(opt_path)
+    opt_hist = _optional_onnx_op_histogram(opt_path)
+    if opt_hist is not None:
+        summary["optimized_op_histogram"] = opt_hist
+    return summary
 
 
 def worker(job_path: Path, result_path: Path) -> None:
@@ -282,6 +514,8 @@ def worker(job_path: Path, result_path: Path) -> None:
     worker_cores = job.get("worker_cores")
     if worker_cores:
         worker_cores = [int(c) for c in worker_cores]
+    extra_config = job.get("extra_config") or None
+    provider = job.get("provider", "cpu")
     warmup = int(job["warmup"])
     iters = int(job["iters"])
     tag = f"[{job['index']}/{job['total']}] {name}"
@@ -291,28 +525,51 @@ def worker(job_path: Path, result_path: Path) -> None:
 
     result = {"name": name, "precision": model.get("precision", "fp32"),
               "threads": threads, "spinning": spinning, "worker_cores": worker_cores,
+              "extra_config": extra_config, "provider": provider,
               "soc_before": _soc_status()}
+    for opt_key in ("group", "baseline", "nano_ref", "total_params", "encoder_params", "ap"):
+        if model.get(opt_key) is not None:
+            result[opt_key] = model[opt_key]
     started = time.perf_counter()
 
+    profile_threads = job.get("profile_threads")
     sweep = job.get("sweep_threads")
-    if sweep:
+    if profile_threads:
+        refs = np.load(model["refs"]) if model.get("refs") else None
+        image_u8 = (refs["inputs"][:1] if refs is not None
+                    else np.random.randint(0, 256, (1, res, res, 3), dtype=np.uint8))
+        result["profile"] = {}
+        prof_dir = Path(job["profile_out"])
+        keep_trace = bool(job.get("keep_trace", False))
+        for t in profile_threads:
+            run_cores = _resolve_thread_cores(int(t), worker_cores)
+            progress(f"profile t={t} cores={run_cores} start")
+            result["profile"][str(t)] = _profile_run(
+                onnx_path, image_u8, int(t), spinning, run_cores,
+                warmup, iters, prof_dir, name, extra_config, provider, keep_trace)
+    elif sweep:
         refs = np.load(model["refs"]) if model.get("refs") else None
         image_u8 = (refs["inputs"][:1] if refs is not None
                     else np.random.randint(0, 256, (1, res, res, 3), dtype=np.uint8))
         result["sweep"] = {}
         for t in sweep:
+            run_cores = _resolve_thread_cores(int(t), worker_cores)
             session = edge_runtime.make_session(
-                onnx_path, threads=t, spinning=spinning, worker_cores=worker_cores)
-            progress(f"forward sweep t={t} spinning={spinning} cores={worker_cores} start")
-            result["sweep"][str(t)] = _forward_bench(
+                onnx_path, threads=t, spinning=spinning, worker_cores=run_cores,
+                extra_config=extra_config, provider=provider)
+            progress(f"forward sweep t={t} spinning={spinning} cores={run_cores} start")
+            bench_res = _forward_bench(
                 session, image_u8, max(5, warmup // 2), iters,
                 progress=lambda j, m, t=t: progress(f"forward t={t} iter {j}/{m}"))
+            bench_res["worker_cores"] = run_cores
+            result["sweep"][str(t)] = bench_res
             del session
             gc.collect()
     else:
         t0 = time.perf_counter()
         session = edge_runtime.make_session(
-            onnx_path, threads=threads, spinning=spinning, worker_cores=worker_cores)
+            onnx_path, threads=threads, spinning=spinning, worker_cores=worker_cores,
+            extra_config=extra_config, provider=provider)
         result["session_create_ms"] = (time.perf_counter() - t0) * 1000
         result["model_size_bytes"] = Path(onnx_path).stat().st_size
 
@@ -362,17 +619,104 @@ def worker(job_path: Path, result_path: Path) -> None:
     progress(f"done rss={result['peak_rss_kb']} kB")
 
 
+# ------------------------------- membw side --------------------------------
+
+def _membw_worker(core: int | None, n_floats: int, iters: int, barrier, out_q) -> None:
+    if core is not None:
+        edge_runtime.pin_process([core])
+    a = np.ones(n_floats, dtype=np.float32)
+    b = np.full(n_floats, 2.0, dtype=np.float32)
+    c = np.empty(n_floats, dtype=np.float32)
+    for _ in range(2):
+        np.copyto(c, a)
+        np.add(a, b, out=c)
+
+    barrier.wait(timeout=60)
+    t0 = time.perf_counter()
+    for _ in range(iters):
+        np.copyto(c, a)
+    barrier.wait(timeout=60)
+    copy_s = time.perf_counter() - t0
+
+    barrier.wait(timeout=60)
+    t1 = time.perf_counter()
+    for _ in range(iters):
+        np.add(a, b, out=c)
+    barrier.wait(timeout=60)
+    add_s = time.perf_counter() - t1
+
+    if out_q is not None:
+        out_q.put((copy_s, add_s))
+
+
+def _membw_bench(threads_list: list[int], total_mb: int, iters: int, out_dir: Path) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        avail = sorted(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        avail = list(range(max(threads_list)))
+
+    ctx = mp.get_context("spawn")
+    rows = []
+    total_bytes = int(total_mb) * (1024 * 1024)
+    for n in threads_list:
+        per_floats = max(1, (total_bytes // 4) // n)
+        actual_bytes = per_floats * 4 * n
+        barrier = ctx.Barrier(n)
+        out_q = ctx.Queue()
+        procs = []
+        for idx in range(n):
+            core = avail[idx % len(avail)] if avail else None
+            p = ctx.Process(
+                target=_membw_worker,
+                args=(core, per_floats, iters, barrier, out_q if idx == 0 else None),
+            )
+            p.start()
+            procs.append(p)
+        for p in procs:
+            p.join(timeout=120)
+            if p.is_alive():
+                p.kill()
+                p.join()
+                raise RuntimeError("membw worker timed out")
+            if p.exitcode != 0:
+                raise RuntimeError(f"membw worker failed with exit code {p.exitcode}")
+        copy_s, add_s = out_q.get(timeout=5)
+        copy_gbps = (2.0 * actual_bytes * iters) / copy_s / 1e9
+        add_gbps = (3.0 * actual_bytes * iters) / add_s / 1e9
+        rows.append({
+            "threads": n,
+            "total_array_mb": round(actual_bytes / (1024 * 1024), 2),
+            "iters": iters,
+            "copy_gbps": round(copy_gbps, 2),
+            "add_gbps": round(add_gbps, 2),
+        })
+
+    payload = {"runtime": edge_runtime.runtime_info(), "soc": _soc_status(), "results": rows}
+    (out_dir / "membw_summary.json").write_text(json.dumps(payload, indent=2))
+    md_lines = [
+        "# RPi5 Memory Bandwidth Baseline (multi-process numpy)", "",
+        "| threads | total array MB | copy GB/s (2*B) | add GB/s (3*B) |",
+        "|---:|---:|---:|---:|",
+        *[f"| {r['threads']} | {r['total_array_mb']:.1f} | {r['copy_gbps']:.2f} | {r['add_gbps']:.2f} |" for r in rows],
+        "",
+    ]
+    md = "\n".join(md_lines)
+    (out_dir / "membw_summary.md").write_text(md)
+    print(md, flush=True)
+
+
 # ------------------------------- parent side -------------------------------
 
 def _cool_down(cool_temp, max_wait_s, idle_sleep_s):
     status = _soc_status()
     if status["temp_c"] is None:
-        print(f"[bench] no vcgencmd; sleeping {idle_sleep_s}s between models", flush=True)
+        print(f"[bench] no thermal sensor; sleeping {idle_sleep_s}s between models", flush=True)
         time.sleep(idle_sleep_s)
         return
     waited = 0.0
     while status["temp_c"] is not None and status["temp_c"] >= cool_temp and waited < max_wait_s:
-        print(f"[bench] temp {status['temp_c']:.1f}C >= {cool_temp}C; cooling...", flush=True)
+        print(f"[bench] temp {status['temp_c']:.1f}C ({status['temp_source']}) >= {cool_temp}C; cooling...", flush=True)
         time.sleep(10)
         waited += 10
         status = _soc_status()
@@ -392,7 +736,7 @@ def _markdown(results):
         "# RPi5 bench summary", "",
         "| model | precision | fwd p50 ms | fwd p95 ms | serial p50 ms | "
         "serial fps | shared4 fps | shared4_nospin fps | pinned31 fps | "
-        "pre share | peak RSS MB | match rate |",
+        "pre share | peak RSS MB | match(0.99/0.75/0.50) |",
         "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for r in results:
@@ -404,6 +748,11 @@ def _markdown(results):
         cons = r.get("consistency") or {}
         pre_share = (serial_rounds[0].get("preprocess_share")
                      if serial_rounds else None)
+        match_str = (
+            f"{cons.get('match_rate_overall', float('nan')):.3f}/"
+            f"{cons.get('match_rate_iou75', float('nan')):.3f}/"
+            f"{cons.get('match_rate_iou50', float('nan')):.3f}"
+        )
         lines.append(
             f"| {r['name']} | {r.get('precision', 'fp32')} "
             f"| {fwd.get('p50_ms', float('nan')):.2f} "
@@ -415,8 +764,34 @@ def _markdown(results):
             f"| {fps_rounds(pipes.get('pinned31'))} "
             f"| {(pre_share if pre_share is not None else float('nan')):.2f} "
             f"| {r.get('peak_rss_kb', 0) / 1024:.0f} "
-            f"| {cons.get('match_rate_overall', float('nan')):.4f} |")
+            f"| {match_str} |")
     lines.append("")
+    return "\n".join(lines)
+
+
+def _profile_markdown(results) -> str:
+    lines = ["# RPi5 ORT Profile Summary", ""]
+    for r in results:
+        prof_map = r.get("profile") or {}
+        for t, p in prof_map.items():
+            fwd = p.get("forward") or {}
+            lines.append(f"## {r['name']} (t={t}, fwd p50={fwd.get('p50_ms', float('nan')):.2f} ms)")
+            lines.append("")
+            lines.append("### Module Groups")
+            lines.append("| group | share | ms/run |")
+            lines.append("|---|---:|---:|")
+            for grp, info in (p.get("by_group") or {}).items():
+                lines.append(f"| {grp} | {info['share']*100:.1f}% | {info['ms_per_run']:.2f} |")
+            lines.append("")
+            lines.append("### Top Ops (executed)")
+            lines.append("| op | share | ms/run | nodes/run |")
+            lines.append("|---|---:|---:|---:|")
+            for item in (p.get("by_op") or [])[:12]:
+                lines.append(
+                    f"| {item['op']} | {item['share']*100:.1f}% | "
+                    f"{item['ms_per_run']:.2f} | {item['executed_nodes_per_run']:.1f} |"
+                )
+            lines.append("")
     return "\n".join(lines)
 
 
@@ -436,6 +811,9 @@ def main() -> None:
                              "(e.g. '1,2,3' for Plan 3+1 isolating core 0 for Qt/IO)")
     parser.add_argument("--spinning", action="store_true",
                         help="enable ORT intra-op busy spinning (off by default)")
+    parser.add_argument("--extra-config", type=str, default=None,
+                        help="comma-separated ORT session config key=value entries")
+    parser.add_argument("--provider", choices=["cpu", "xnnpack"], default="cpu")
     parser.add_argument("--pipeline-modes", type=str, default=None,
                         help="comma-separated subset of shared4,shared4_nospin,pinned31")
     parser.add_argument("--reader-core", type=int, default=0)
@@ -445,6 +823,16 @@ def main() -> None:
     parser.add_argument("--thread-sweep", type=str, default=None,
                         help="e.g. 1,2,3,4; runs forward only")
     parser.add_argument("--sweep-models", type=str, default=None)
+    parser.add_argument("--profile", action="store_true",
+                        help="run ORT operator/module profiling and save optimized graphs")
+    parser.add_argument("--profile-threads", type=str, default="1,3,4")
+    parser.add_argument("--profile-models", type=str, default=None)
+    parser.add_argument("--keep-trace", action="store_true")
+    parser.add_argument("--membw", action="store_true",
+                        help="run 1T and multi-process memory bandwidth baseline")
+    parser.add_argument("--membw-threads", type=str, default="1,4")
+    parser.add_argument("--membw-mb", type=int, default=256)
+    parser.add_argument("--membw-iters", type=int, default=12)
     parser.add_argument("--e2e-rounds", type=int, default=1,
                         help="repeat each e2e mode this many times")
     parser.add_argument("--only", type=str, default=None)
@@ -459,10 +847,19 @@ def main() -> None:
         [m.strip() for m in args.pipeline_modes.split(",") if m.strip()]
         if args.pipeline_modes else None
     )
+    extra_config = _parse_kv(args.extra_config)
 
     if args.command == "__worker__":
         worker(args.job, args.result)
         return
+
+    if args.membw:
+        t_list = [int(t) for t in args.membw_threads.split(",") if t.strip()]
+        _membw_bench(t_list, args.membw_mb, args.membw_iters, args.out)
+        return
+
+    if args.models is None:
+        parser.error("--models is required unless --membw is set")
 
     base = args.models.parent
     models = json.loads(args.models.read_text())["models"]
@@ -478,20 +875,49 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     results = []
 
+    if args.profile:
+        p_threads = [int(t) for t in args.profile_threads.split(",") if t.strip()]
+        wanted = (
+            set(args.profile_models.split(",")) if args.profile_models
+            else {m["name"] for m in models}
+        )
+        targets = [m for m in models if m["name"] in wanted]
+        prof_dir = out_dir / "profiles"
+        for i, m in enumerate(targets):
+            _cool_down(args.cool_temp, args.cool_max_wait, args.cool_sleep)
+            job = {
+                "model": m, "index": i + 1, "total": len(targets),
+                "threads": args.threads, "spinning": args.spinning,
+                "worker_cores": worker_cores, "extra_config": extra_config,
+                "provider": args.provider, "warmup": args.warmup, "iters": args.iters,
+                "profile_threads": p_threads, "profile_out": str(prof_dir),
+                "keep_trace": args.keep_trace,
+            }
+            results.append(_run_worker(job, out_dir, m["name"]))
+        payload = {"runtime": edge_runtime.runtime_info(), "models": results}
+        (out_dir / "profile_summary.json").write_text(json.dumps(payload, indent=2))
+        md = _profile_markdown(results)
+        (out_dir / "profile_summary.md").write_text(md)
+        print(f"[bench] profile summary written to {out_dir / 'profile_summary.json'}", flush=True)
+        print(md, flush=True)
+        return
+
     # optional thread sweep (forward only) on a subset of models
     if args.thread_sweep:
         sweep = [int(t) for t in args.thread_sweep.split(",")]
         wanted = set(args.sweep_models.split(",")) if args.sweep_models else {
             m["name"] for m in models}
-        for i, m in enumerate([m for m in models if m["name"] in wanted]):
+        targets = [m for m in models if m["name"] in wanted]
+        for i, m in enumerate(targets):
             _cool_down(args.cool_temp, args.cool_max_wait, args.cool_sleep)
-            job = {"model": m, "index": i + 1, "total": len(models),
+            job = {"model": m, "index": i + 1, "total": len(targets),
                    "threads": args.threads, "spinning": args.spinning,
-                   "worker_cores": worker_cores, "warmup": args.warmup,
+                   "worker_cores": worker_cores, "extra_config": extra_config,
+                   "provider": args.provider, "warmup": args.warmup,
                    "iters": args.iters, "sweep_threads": sweep,
                    "reader_core": args.reader_core}
             results.append(_run_worker(job, out_dir, m["name"]))
-        _finish(results, out_dir)
+        _finish(results, out_dir, models_by_name={m["name"]: m for m in models})
         return
 
     total = len(models)
@@ -499,13 +925,14 @@ def main() -> None:
         _cool_down(args.cool_temp, args.cool_max_wait, args.cool_sleep)
         job = {"model": m, "index": i + 1, "total": total,
                "threads": args.threads, "spinning": args.spinning,
-               "worker_cores": worker_cores, "pipeline_modes": pipeline_modes,
+               "worker_cores": worker_cores, "extra_config": extra_config,
+               "provider": args.provider, "pipeline_modes": pipeline_modes,
                "warmup": args.warmup, "iters": args.iters,
                "reader_core": args.reader_core,
                "e2e_rounds": args.e2e_rounds,
                "images": str(args.images) if args.images else None}
         results.append(_run_worker(job, out_dir, m["name"]))
-    _finish(results, out_dir)
+    _finish(results, out_dir, models_by_name={m["name"]: m for m in models})
 
 
 def _run_worker(job, out_dir, name):
@@ -523,10 +950,173 @@ def _run_worker(job, out_dir, name):
     return result
 
 
-def _finish(results, out_dir):
+SCORECARD_COLUMNS = [
+    "model", "group", "precision", "total_params_M", "enc_params_M",
+    "enc_prune_pct", "size_MB", "size_save_pct", "rss_MB", "ap", "ap_imgs",
+    "delta_ap", "fwd_p50_ms", "pinned31_fps", "shared4_fps",
+    "pinned31_vs_shared4", "speedup_vs_base",
+    "speedup_vs_nano", "match_099_075_050",
+]
+
+
+def _scale_ap(ap_val):
+    if ap_val is None:
+        return None
+    v = float(ap_val)
+    return v * 100.0 if v <= 1.0 else v
+
+
+def _pipeline_mode_fps(r, mode: str):
+    pipes = r.get("e2e_pipelines") or {}
+    entries = pipes.get(mode) or []
+    vals = [e["throughput_fps"] for e in entries if e.get("throughput_fps") is not None]
+    return statistics.median(vals) if vals else None
+
+
+def _pinned31_fps(r):
+    return _pipeline_mode_fps(r, "pinned31")
+
+
+def _scorecard_outputs(results, models_by_name):
+    models_by_name = models_by_name or {}
+    results_by_name = {r["name"]: r for r in results if "name" in r}
+
+    def _get(r, key):
+        if r.get(key) is not None:
+            return r[key]
+        return models_by_name.get(r["name"], {}).get(key)
+
+    def _ap_info(r):
+        ap_obj = _get(r, "ap")
+        if isinstance(ap_obj, dict) and ap_obj.get("AP") is not None:
+            return _scale_ap(ap_obj["AP"]), ap_obj.get("images")
+        return None, (ap_obj.get("images") if isinstance(ap_obj, dict) else None)
+
+    def _speedup(r, ref_r):
+        if not ref_r:
+            return None
+        r_fwd = (r.get("forward") or {}).get("p50_ms")
+        ref_fwd = (ref_r.get("forward") or {}).get("p50_ms")
+        if r_fwd and ref_fwd and r_fwd > 0:
+            return ref_fwd / r_fwd
+        r_fps = _pinned31_fps(r)
+        ref_fps = _pinned31_fps(ref_r)
+        if r_fps and ref_fps and ref_fps > 0:
+            return r_fps / ref_fps
+        return None
+
+    csv_rows = []
+    md_rows = []
+    for r in results:
+        name = r["name"]
+        group = _get(r, "group")
+        precision = _get(r, "precision") or "fp32"
+        total_params = _get(r, "total_params")
+        enc_params = _get(r, "encoder_params")
+        size_bytes = r.get("model_size_bytes")
+        rss_kb = r.get("peak_rss_kb")
+        ap_val, ap_imgs = _ap_info(r)
+        fwd_p50 = (r.get("forward") or {}).get("p50_ms")
+        p31_fps = _pinned31_fps(r)
+        s4_fps = _pipeline_mode_fps(r, "shared4")
+        p31_gain = (p31_fps / s4_fps) if (p31_fps and s4_fps and s4_fps > 0) else None
+
+        base_name = _get(r, "baseline")
+        base_r = results_by_name.get(base_name) if base_name else None
+        nano_name = _get(r, "nano_ref")
+        nano_r = results_by_name.get(nano_name) if nano_name else None
+
+        enc_prune_pct = None
+        size_save_pct = None
+        delta_ap = None
+        if base_r is not None:
+            base_enc = _get(base_r, "encoder_params")
+            if enc_params is not None and base_enc and base_enc > 0:
+                enc_prune_pct = 100.0 * (base_enc - enc_params) / base_enc
+            base_size = base_r.get("model_size_bytes")
+            if size_bytes is not None and base_size and base_size > 0:
+                size_save_pct = 100.0 * (base_size - size_bytes) / base_size
+            base_ap, _ = _ap_info(base_r)
+            if ap_val is not None and base_ap is not None:
+                delta_ap = ap_val - base_ap
+
+        sp_base = _speedup(r, base_r)
+        sp_nano = _speedup(r, nano_r)
+
+        cons = r.get("consistency") or {}
+        if cons:
+            match_str = (
+                f"{cons.get('match_rate_overall', float('nan')):.3f}/"
+                f"{cons.get('match_rate_iou75', float('nan')):.3f}/"
+                f"{cons.get('match_rate_iou50', float('nan')):.3f}"
+            )
+        else:
+            match_str = ""
+
+        def fmt(val, spec, md_suffix=""):
+            if val is None:
+                return "", "-"
+            return f"{val:{spec}}", f"{val:{spec}}{md_suffix}"
+
+        c_tot, m_tot = fmt(total_params / 1e6 if total_params is not None else None, ".2f")
+        c_enc, m_enc = fmt(enc_params / 1e6 if enc_params is not None else None, ".2f")
+        c_prn, m_prn = fmt(enc_prune_pct, ".1f", "%")
+        c_sz, m_sz = fmt(size_bytes / 1e6 if size_bytes is not None else None, ".2f")
+        c_ssv, m_ssv = fmt(size_save_pct, ".1f", "%")
+        c_rss, m_rss = fmt(rss_kb / 1024.0 if rss_kb is not None else None, ".0f")
+        c_ap, m_ap = fmt(ap_val, ".2f")
+        c_imgs = str(ap_imgs) if ap_imgs is not None else ""
+        m_imgs = c_imgs or "-"
+        c_dap, m_dap = fmt(delta_ap, "+.2f")
+        c_fwd, m_fwd = fmt(fwd_p50, ".2f")
+        c_fps, m_fps = fmt(p31_fps, ".2f")
+        c_s4, m_s4 = fmt(s4_fps, ".2f")
+        c_p31g, m_p31g = fmt(p31_gain, ".2f", "x")
+        c_spb, m_spb = fmt(sp_base, ".2f", "x")
+        c_spn, m_spn = fmt(sp_nano, ".2f", "x")
+
+        csv_rows.append([
+            name, group or "", precision, c_tot, c_enc, c_prn, c_sz, c_ssv,
+            c_rss, c_ap, c_imgs, c_dap, c_fwd, c_fps, c_s4, c_p31g, c_spb,
+            c_spn, match_str,
+        ])
+        md_rows.append([
+            name, group or "-", precision, m_tot, m_enc, m_prn, m_sz, m_ssv,
+            m_rss, m_ap, m_imgs, m_dap, m_fwd, m_fps, m_s4, m_p31g, m_spb,
+            m_spn, match_str or "-",
+        ])
+
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow(SCORECARD_COLUMNS)
+    writer.writerows(csv_rows)
+    csv_text = buf.getvalue()
+
+    aligns = [
+        "---", "---", "---", "---:", "---:", "---:", "---:", "---:",
+        "---:", "---:", "---:", "---:", "---:", "---:", "---:", "---:",
+        "---:", "---:", "---:",
+    ]
+    md_lines = [
+        "# RPi5 Edge Scorecard", "",
+        "| " + " | ".join(SCORECARD_COLUMNS) + " |",
+        "|" + "|".join(aligns) + "|",
+        *["| " + " | ".join(row) + " |" for row in md_rows],
+        "",
+    ]
+    return "\n".join(md_lines), csv_text
+
+
+def _finish(results, out_dir, models_by_name=None):
     (out_dir / "bench_summary.json").write_text(json.dumps(results, indent=2))
     (out_dir / "bench_summary.md").write_text(_markdown(results))
+    sc_md, sc_csv = _scorecard_outputs(results, models_by_name)
+    (out_dir / "edge_scorecard.md").write_text(sc_md)
+    (out_dir / "edge_scorecard.csv").write_text(sc_csv)
+    (out_dir / "runtime_info.json").write_text(
+        json.dumps(edge_runtime.runtime_info(), indent=2))
     print(f"[bench] summary written to {out_dir / 'bench_summary.json'}", flush=True)
+    print(f"[bench] scorecard written to {out_dir / 'edge_scorecard.md'}", flush=True)
     print(_markdown(results), flush=True)
 
 

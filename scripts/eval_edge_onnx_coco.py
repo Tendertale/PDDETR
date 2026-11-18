@@ -34,8 +34,9 @@ def worker(job: dict) -> None:
     entries = _load_val_entries(coco_root)
     by_id = {e["id"]: e for e in entries}
     ids = [int(i) for i in job["image_ids"]]
-    session = edge_runtime.make_session(job["onnx"], threads=int(job["threads"]),
-                                        spinning=True)
+    session = edge_runtime.make_session(
+        job["onnx"], threads=int(job["threads"]),
+        spinning=bool(job.get("spinning", False)))
     res = int(job["res"])
     num_select = int(job["num_select"])
     decoder = job["decoder"]
@@ -96,7 +97,9 @@ def main() -> None:
     parser.add_argument("--coco-root", type=Path, default=None)
     parser.add_argument("--decoder", choices=["cv2", "pil"], default="cv2")
     parser.add_argument("--workers", type=int, default=4)
-    parser.add_argument("--threads", type=int, default=6)
+    parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("--spinning", action="store_true",
+                        help="enable ORT intra-op spinning (off by default to prevent core contention)")
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--image-ids", type=Path, default=None,
                         help="JSON list of image ids to evaluate (subset)")
@@ -140,7 +143,8 @@ def main() -> None:
         shard_files.append(pred_path)
         job = {"shard": k, "onnx": str(args.onnx), "coco_root": str(args.coco_root),
                "res": res, "num_select": num_select, "decoder": args.decoder,
-               "threads": args.threads, "image_ids": shard, "out": str(pred_path)}
+               "threads": args.threads, "spinning": bool(args.spinning),
+               "image_ids": shard, "out": str(pred_path)}
         job_path = tmp / f"job_{k}.json"
         job_path.write_text(json.dumps(job))
         cmd = [sys.executable, str(Path(__file__).resolve()), "__worker__",

@@ -27,9 +27,11 @@ from rfdetr.deploy.edge_export import (
     OPSET_VERSION,
     bake_position_encoding,
     build_edge_model,
-    encoder_parameter_count,
+    convert_dinov2_sdpa_to_eager,
     export_edge_onnx,
+    fold_layerscale_into_linear,
     fold_normalization_into_patch_conv,
+    model_parameter_breakdown,
     preprocess_reference,
     sha256_file,
     write_json,
@@ -142,6 +144,12 @@ def main() -> None:
                         help="comma-separated route names (default: all catalog routes)")
     parser.add_argument("--pairs", type=str, default=None,
                         help="override decoder pairs as D:Q,D:Q,...")
+    parser.add_argument("--simplify", action="store_true",
+                        help="run onnxsim static graph simplification after export")
+    parser.add_argument("--fold-layerscale", action="store_true",
+                        help="fold DINOv2 LayerScale into preceding Linear layers before export")
+    parser.add_argument("--eager-attention", action="store_true",
+                        help="replace DINOv2 SDPA with explicit eager attention for ORT ViT fusion")
     args = parser.parse_args()
 
     device = torch.device("cpu")
@@ -192,8 +200,12 @@ def main() -> None:
     # ---- graph-level optimizations on the export copy ----
     bake_info = bake_position_encoding(model, args.resolution)
     fold_info = fold_normalization_into_patch_conv(model)
+    ls_fold_info = fold_layerscale_into_linear(model) if args.fold_layerscale else None
+    eager_info = convert_dinov2_sdpa_to_eager(model) if args.eager_attention else None
 
-    onnx_path = export_edge_onnx(model, args.resolution, out_dir / "model.onnx", device)
+    onnx_path = export_edge_onnx(
+        model, args.resolution, out_dir / "model.onnx", device,
+        simplify=args.simplify)
     print(f"[export] wrote {onnx_path} ({time.time() - t0:.1f}s)", flush=True)
 
     # ---- ORT CPU consistency vs eager references ----
@@ -237,12 +249,21 @@ def main() -> None:
             {"path": str(args.base_checkpoint), "sha256": sha256_file(args.base_checkpoint)}
             if args.base_checkpoint else None),
         "git_sha": args.git_sha or _git_sha(),
-        "encoder_params": encoder_parameter_count(model),
+        "encoder_params": (breakdown := model_parameter_breakdown(model))["encoder_params"],
+        "total_params": breakdown["total_params"],
+        "param_breakdown": breakdown,
         "pos_encoding_bake": bake_info,
         "normalization_fold": fold_info,
+        "fold_layerscale": bool(args.fold_layerscale),
+        "eager_attention": bool(args.eager_attention),
+        "simplify": bool(args.simplify),
         "onnx_file_size": onnx_path.stat().st_size,
         "export_seconds": round(time.time() - t0, 2),
     }
+    if ls_fold_info is not None:
+        meta["layerscale_fold"] = ls_fold_info
+    if eager_info is not None:
+        meta["eager_conversion"] = eager_info
     if args.kind == "stage2" and args.stage2_config:
         meta["stage2_run_config"] = str(args.stage2_config)
     write_json(out_dir / "model_meta.json", meta)
@@ -331,6 +352,9 @@ def _run_split(args, model, margs, device, t0) -> None:
     model.export()
     bake_info = bake_position_encoding(model, args.resolution)
     fold_info = fold_normalization_into_patch_conv(model)
+    ls_fold_info = fold_layerscale_into_linear(model) if args.fold_layerscale else None
+    eager_info = convert_dinov2_sdpa_to_eager(model) if args.eager_attention else None
+    breakdown = model_parameter_breakdown(model)
     metadata = {
         "catalog_path": str(args.catalog),
         "catalog_hash": catalog.catalog_hash,
@@ -338,13 +362,23 @@ def _run_split(args, model, margs, device, t0) -> None:
                             "sha256": sha256_file(args.router_artifact)},
         "checkpoint": {"path": str(args.checkpoint), "sha256": sha256_file(args.checkpoint)},
         "git_sha": args.git_sha or _git_sha(),
+        "total_params": breakdown["total_params"],
+        "param_breakdown": breakdown,
         "pos_encoding_bake": bake_info,
         "normalization_fold": fold_info,
+        "fold_layerscale": bool(args.fold_layerscale),
+        "eager_attention": bool(args.eager_attention),
+        "simplify": bool(args.simplify),
     }
+    if ls_fold_info is not None:
+        metadata["layerscale_fold"] = ls_fold_info
+    if eager_info is not None:
+        metadata["eager_conversion"] = eager_info
     manifest_path = export_split_edge_onnx(
         model, policy, sorted(pair_set), args.resolution, out_dir, device,
         routes=routes, margin_threshold=margin,
-        complexity_bypass_threshold=bypass, metadata=metadata)
+        complexity_bypass_threshold=bypass, metadata=metadata,
+        simplify=args.simplify)
     print(f"[split] wrote {manifest_path} ({time.time() - t0:.1f}s)", flush=True)
 
     if refs:

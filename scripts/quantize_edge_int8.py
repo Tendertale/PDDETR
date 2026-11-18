@@ -13,6 +13,7 @@ Calibration: 256 fixed-seed train2017 images through edge_runtime.preprocess
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import random
 import sys
@@ -24,10 +25,13 @@ sys.path.insert(0, str(ROOT / "deploy" / "rpi5"))
 
 import numpy as np
 import onnx
+from onnx import helper
+import onnxruntime
 
 import edge_runtime
 from onnxruntime.quantization import (
     CalibrationDataReader,
+    QuantizationMode,
     QuantType,
     quantize_dynamic,
     quantize_static,
@@ -158,7 +162,15 @@ def _matmuls_with_high_rank_weights(model: onnx.ModelProto) -> list[str]:
     return names
 
 
-def _group_of(node_name: str) -> str:
+def _group_of(node_or_name) -> str:
+    if isinstance(node_or_name, str):
+        node_name = node_or_name
+        op_type = ""
+    else:
+        node_name = node_or_name.name or ""
+        op_type = node_or_name.op_type
+    if op_type in {"Attention", "QAttention"} or node_name.startswith("Attention_"):
+        return "encoder"
     for group, sub in GROUP_SUBSTRINGS.items():
         if sub in node_name:
             return group
@@ -239,49 +251,64 @@ def _validate_quantized(model: onnx.ModelProto, op_types, selected_groups,
     return report
 
 
-def _select_dynamic_nodes(model: onnx.ModelProto, groups, roles):
-    """Select MatMul nodes on the un-preprocessed graph for DynamicQuantizeMatMul.
+def _select_dynamic_nodes(model: onnx.ModelProto, groups, roles,
+                          include_conv: bool = False,
+                          include_attention: bool = False):
+    """Select MatMul (and optionally Conv/Attention) nodes for dynamic INT8.
 
     Running dynamic quantization without ``quant_pre_process`` keeps ``MatMul``
     nodes intact (instead of fusing them into ``Gemm``, which ORT's dynamic
-    quantizer skips) while preserving ORT's fused ``Gelu`` kernel.
+    quantizer skips).
     """
-    raw_matmuls = _quantizable_nodes(model, ["MatMul"])
+    op_types = ["MatMul"]
+    if include_conv:
+        op_types.append("Conv")
+    if include_attention:
+        op_types.append("Attention")
+    raw_nodes = _quantizable_nodes(model, op_types)
     act_act = set(_act_act_matmuls(model))
     high_rank = set(_matmuls_with_high_rank_weights(model))
     excluded = sorted(
-        {n.name for n in raw_matmuls if any(s in n.name for s in EXCLUDE_SUBSTRINGS_FULL)}
+        {n.name for n in raw_nodes if any(s in n.name for s in EXCLUDE_SUBSTRINGS_FULL)}
         | act_act
         | high_rank
     )
     excluded_set = set(excluded)
     wanted: list[str] = []
-    for n in raw_matmuls:
+    for n in raw_nodes:
         if n.name in excluded_set:
             continue
-        if groups:
-            if not any(GROUP_SUBSTRINGS[g] in n.name for g in groups):
-                continue
-            if roles and GROUP_SUBSTRINGS["encoder"] in n.name:
-                if not any(any(s in n.name for s in ENCODER_ROLE_SUBSTRINGS[r])
-                           for r in roles):
+        group = _group_of(n)
+        if groups and group not in groups:
+            continue
+        if roles and group == "encoder":
+            if n.op_type == "Attention":
+                if "qkv" not in roles:
                     continue
+            elif not any(any(s in n.name for s in ENCODER_ROLE_SUBSTRINGS[r]) for r in roles):
+                continue
         wanted.append(n.name)
     return sorted(wanted), excluded, sorted(act_act), sorted(high_rank)
 
 
+DYNAMIC_QUANTIZED_OPS = {
+    "DynamicQuantizeMatMul",
+    "MatMulInteger",
+    "MatMulIntegerToFloat",
+    "ConvInteger",
+    "QAttention",
+}
+
+
 def _dynamic_census(qmodel: onnx.ModelProto) -> dict:
-    """Count dynamically quantized vs remaining FP32 MatMul/Gemm/Conv ops."""
+    """Count dynamically quantized vs remaining FP32 MatMul/Gemm/Conv/Attention ops."""
     census = {}
     for n in qmodel.graph.node:
-        if n.op_type not in {"MatMul", "Gemm", "Conv",
-                             "DynamicQuantizeMatMul", "MatMulInteger",
-                             "MatMulIntegerToFloat"}:
+        if n.op_type not in ({"MatMul", "Gemm", "Conv", "Attention"} | DYNAMIC_QUANTIZED_OPS):
             continue
-        group = _group_of(n.name)
+        group = _group_of(n)
         bucket = census.setdefault(group, {"quantized": 0, "fp32": 0})
-        if n.op_type in {"DynamicQuantizeMatMul", "MatMulInteger",
-                         "MatMulIntegerToFloat"}:
+        if n.op_type in DYNAMIC_QUANTIZED_OPS:
             bucket["quantized"] += 1
         else:
             bucket["fp32"] += 1
@@ -291,7 +318,7 @@ def _dynamic_census(qmodel: onnx.ModelProto) -> dict:
 def _validate_dynamic_quantized(qmodel: onnx.ModelProto, selected_groups) -> dict:
     failures = []
     for n in qmodel.graph.node:
-        if n.op_type in {"DynamicQuantizeMatMul", "MatMulInteger", "MatMulIntegerToFloat"}:
+        if n.op_type in DYNAMIC_QUANTIZED_OPS:
             if any(s in n.name for s in EXCLUDE_SUBSTRINGS_FULL):
                 failures.append(f"excluded node was dynamically quantized: {n.name}")
     census = _dynamic_census(qmodel)
@@ -301,6 +328,81 @@ def _validate_dynamic_quantized(qmodel: onnx.ModelProto, selected_groups) -> dic
     if failures:
         raise SystemExit("[quant] dynamic validation FAILED:\n  " + "\n  ".join(failures))
     return census
+
+
+@contextlib.contextmanager
+def _in_memory_quantizer_shape_infer():
+    """Keep ONNXQuantizer shape inference in memory for custom ``com.microsoft`` ops."""
+    from onnxruntime.quantization import base_quantizer as ort_bqmod
+    from onnxruntime.quantization import onnx_quantizer as ort_qmod
+    from onnxruntime.quantization import quant_utils
+
+    orig_bq = ort_bqmod.save_and_reload_model_with_shape_infer
+    orig_oq = ort_qmod.save_and_reload_model_with_shape_infer
+    orig_qu = quant_utils.save_and_reload_model_with_shape_infer
+    noop = lambda m: m  # noqa: E731
+    ort_bqmod.save_and_reload_model_with_shape_infer = noop
+    ort_qmod.save_and_reload_model_with_shape_infer = noop
+    quant_utils.save_and_reload_model_with_shape_infer = noop
+    try:
+        yield
+    finally:
+        ort_bqmod.save_and_reload_model_with_shape_infer = orig_bq
+        ort_qmod.save_and_reload_model_with_shape_infer = orig_oq
+        quant_utils.save_and_reload_model_with_shape_infer = orig_qu
+
+
+def _apply_vit_fusion_for_dynamic(model: onnx.ModelProto, mode: str,
+                                  *, num_heads: int = 6,
+                                  hidden_size: int = 384) -> tuple[onnx.ModelProto, dict]:
+    """Run ORT transformer fusion directly without ORT's basic MatMul->Gemm pass.
+
+    Using ``optimize_by_fusion`` keeps linear layers as ``MatMul + Add`` so
+    dynamic INT8 quantization still covers encoder linears after fusion, while
+    activating ``SkipLayerNormalization``, ``BiasGelu``, and optional ``Attention``.
+    """
+    from onnxruntime.transformers import optimizer as ort_opt
+    from onnxruntime.transformers.fusion_options import FusionOptions
+    from onnxruntime.transformers.shape_infer_helper import SymbolicShapeInference
+
+    nodes_before = len(model.graph.node)
+    opts = FusionOptions("vit")
+    opts.enable_attention = mode == "full"
+    opt = ort_opt.optimize_by_fusion(
+        onnx.ModelProto.FromString(model.SerializeToString()),
+        model_type="vit",
+        num_heads=int(num_heads),
+        hidden_size=int(hidden_size),
+        optimization_options=opts,
+    )
+    fused = opt.model
+    if not any(op.domain == "com.microsoft" for op in fused.opset_import):
+        fused.opset_import.append(helper.make_opsetid("com.microsoft", 1))
+    fused = SymbolicShapeInference.infer_shapes(
+        fused, int_max=2**31 - 1, auto_merge=True, guess_output_rank=True, verbose=0
+    )
+    op_counts = Counter(n.op_type for n in fused.graph.node)
+    stats = {
+        "mode": mode,
+        "nodes_before": nodes_before,
+        "nodes_after": len(fused.graph.node),
+        "fused_attention_nodes": int(op_counts.get("Attention", 0)),
+        "fused_skiplayernorm_nodes": int(op_counts.get("SkipLayerNormalization", 0)),
+        "fused_biasgelu_nodes": int(op_counts.get("BiasGelu", 0)),
+    }
+    return fused, stats
+
+
+def _size_meta(src_path: Path, out_path: Path) -> dict:
+    src_bytes = src_path.stat().st_size
+    out_bytes = out_path.stat().st_size
+    reduction = (round((1.0 - out_bytes / src_bytes) * 100.0, 2)
+                 if src_bytes > 0 else 0.0)
+    return {
+        "source_file_size_bytes": src_bytes,
+        "file_size_bytes": out_bytes,
+        "size_reduction_pct": reduction,
+    }
 
 
 def main() -> None:
@@ -323,6 +425,20 @@ def main() -> None:
     parser.add_argument("--dynamic-per-channel", action="store_true",
                         help="enable per-channel weights in int8_dynamic mode "
                              "(recommended on ARMv8.2 Cortex-A76 for highest AP/speed)")
+    parser.add_argument("--dynamic-include-conv", action="store_true",
+                        help="also quantize non-excluded Conv nodes (ConvInteger) "
+                             "in int8_dynamic mode")
+    parser.add_argument("--vit-fusion",
+                        choices=["none", "ln_gelu", "full"], default="none",
+                        help="offline ORT ViT fusion before int8_dynamic: "
+                             "'none' (raw MatMul), 'ln_gelu' (SkipLN+BiasGelu), "
+                             "'full' (SkipLN+BiasGelu+Attention)")
+    parser.add_argument("--quantize-attention", action="store_true",
+                        help="include fused com.microsoft.Attention nodes "
+                             "(QAttention) when --vit-fusion full is enabled")
+    parser.add_argument("--act-type", choices=["u8", "s8"], default="u8",
+                        help="activation quantization type for static QDQ: "
+                             "u8 (QUInt8 asymmetric) or s8 (QInt8 symmetric)")
     parser.add_argument("--check", type=Path, default=None, metavar="ONNX",
                         help="only run the weight-quantization census on an "
                              "existing model and exit")
@@ -377,25 +493,69 @@ def main() -> None:
     if args.variant is None:
         parser.error("need --variant or --groups")
 
+    if args.quantize_attention and args.vit_fusion != "full":
+        parser.error("--quantize-attention requires --vit-fusion full")
     if args.variant == "int8_dynamic":
+        fusion_stats = None
+        work_model = model
+        if args.vit_fusion != "none":
+            work_model, fusion_stats = _apply_vit_fusion_for_dynamic(
+                model, args.vit_fusion
+            )
+            print(f"[quant] vit fusion ({args.vit_fusion}): {json.dumps(fusion_stats)}",
+                  flush=True)
+
+        dynamic_op_types = ["MatMul"]
+        if args.dynamic_include_conv:
+            dynamic_op_types.append("Conv")
+        if args.quantize_attention:
+            dynamic_op_types.append("Attention")
+
         nodes_to_quantize, excluded, act_act, high_rank = _select_dynamic_nodes(
-            model, groups, roles
+            work_model, groups, roles,
+            include_conv=args.dynamic_include_conv,
+            include_attention=bool(args.quantize_attention),
         )
         if not nodes_to_quantize:
-            raise RuntimeError("int8_dynamic matched 0 MatMul nodes")
+            raise RuntimeError(
+                f"int8_dynamic matched 0 {'/'.join(dynamic_op_types)} nodes"
+            )
         per_channel = bool(args.dynamic_per_channel)
-        print(f"[quant] quantize_dynamic per_channel={per_channel} "
+        print(f"[quant] quantize_dynamic vit_fusion={args.vit_fusion} "
+              f"per_channel={per_channel} op_types={dynamic_op_types} "
               f"include={len(nodes_to_quantize)} exclude={len(excluded)}",
               flush=True)
-        quantize_dynamic(
-            str(args.onnx),
-            str(args.out),
-            weight_type=QuantType.QInt8,
-            per_channel=per_channel,
-            reduce_range=False,
-            op_types_to_quantize=["MatMul"],
-            nodes_to_quantize=nodes_to_quantize,
-        )
+        if args.vit_fusion == "none":
+            quantize_dynamic(
+                str(args.onnx),
+                str(args.out),
+                weight_type=QuantType.QInt8,
+                per_channel=per_channel,
+                reduce_range=False,
+                op_types_to_quantize=dynamic_op_types,
+                nodes_to_quantize=nodes_to_quantize,
+            )
+        else:
+            from onnxruntime.quantization.onnx_quantizer import ONNXQuantizer
+
+            with _in_memory_quantizer_shape_infer():
+                quantizer = ONNXQuantizer(
+                    model=onnx.ModelProto.FromString(work_model.SerializeToString()),
+                    per_channel=per_channel,
+                    reduce_range=False,
+                    mode=QuantizationMode.IntegerOps,
+                    static=False,
+                    weight_qType=QuantType.QInt8,
+                    activation_qType=QuantType.QUInt8,
+                    tensors_range=None,
+                    nodes_to_quantize=nodes_to_quantize,
+                    nodes_to_exclude=[],
+                    op_types_to_quantize=dynamic_op_types,
+                    extra_options={},
+                )
+                quantizer.quantize_model()
+                onnx.save(quantizer.model.model, str(args.out))
+
         qmodel = onnx.load(str(args.out))
         onnx.checker.check_model(qmodel)
         validation = _validate_dynamic_quantized(
@@ -405,12 +565,20 @@ def main() -> None:
         histogram = Counter(n.op_type for n in qmodel.graph.node)
         meta = {
             "variant": "int8_dynamic",
+            "ort_version": onnxruntime.__version__,
             "source_onnx": str(args.onnx),
-            "quant_format": "DynamicQuantizeMatMul",
+            "quant_format": (
+                "DynamicQuantizeMatMul" if args.vit_fusion == "none"
+                else "MatMulInteger+ViTFusion"
+            ),
             "weight_type": "QInt8",
             "per_channel": per_channel,
             "reduce_range": False,
-            "op_types": ["MatMul"],
+            "op_types": dynamic_op_types,
+            "dynamic_include_conv": bool(args.dynamic_include_conv),
+            "vit_fusion": args.vit_fusion,
+            "quantize_attention": bool(args.quantize_attention),
+            "vit_fusion_stats": fusion_stats,
             "groups": groups,
             "encoder_roles": roles,
             "skip_act_act": True,
@@ -421,13 +589,16 @@ def main() -> None:
             "included_count": len(nodes_to_quantize),
             "quant_census": validation,
             "op_histogram": dict(histogram),
-            "file_size_bytes": args.out.stat().st_size,
+            **_size_meta(args.onnx, args.out),
         }
         meta_path = args.meta or args.out.with_suffix(".quant_meta.json")
         meta_path.parent.mkdir(parents=True, exist_ok=True)
         meta_path.write_text(json.dumps(meta, indent=2))
         print(f"[quant] wrote {args.out} ({meta['file_size_bytes'] / 1e6:.1f} MB) "
-              f"DynamicQuantizeMatMul={histogram.get('DynamicQuantizeMatMul', 0)}",
+              f"DynamicQuantizeMatMul={histogram.get('DynamicQuantizeMatMul', 0)} "
+              f"MatMulInteger={histogram.get('MatMulInteger', 0)} "
+              f"QAttention={histogram.get('QAttention', 0)} "
+              f"ConvInteger={histogram.get('ConvInteger', 0)}",
               flush=True)
         return
 
@@ -527,7 +698,11 @@ def main() -> None:
     method = {"Percentile": CalibrationMethod.Percentile,
               "Entropy": CalibrationMethod.Entropy,
               "MinMax": CalibrationMethod.MinMax}[args.calibrate_method]
-    print(f"[quant] quantize_static variant={args.variant} "
+    act_is_s8 = args.act_type == "s8"
+    act_type = QuantType.QInt8 if act_is_s8 else QuantType.QUInt8
+    act_type_name = "QInt8" if act_is_s8 else "QUInt8"
+    act_symmetric = act_is_s8
+    print(f"[quant] quantize_static variant={args.variant} act={act_type_name} "
           f"method={args.calibrate_method} calib={len(calib_paths)} imgs "
           f"exclude={len(nodes_to_exclude or [])} include={len(nodes_to_quantize or [])}",
           flush=True)
@@ -536,7 +711,7 @@ def main() -> None:
         str(args.out),
         reader,
         quant_format=QuantFormat.QDQ,
-        activation_type=QuantType.QUInt8,
+        activation_type=act_type,
         weight_type=QuantType.QInt8,
         per_channel=True,
         reduce_range=False,
@@ -544,7 +719,8 @@ def main() -> None:
         op_types_to_quantize=op_types,
         nodes_to_quantize=nodes_to_quantize,
         nodes_to_exclude=nodes_to_exclude,
-        extra_options={"ActivationSymmetric": False, "WeightSymmetric": True,
+        extra_options={"ActivationSymmetric": act_symmetric,
+                       "WeightSymmetric": True,
                        "CalibStridedMinMax": args.calib_stride},
     )
     pre_path.unlink(missing_ok=True)
@@ -560,9 +736,11 @@ def main() -> None:
     qdq_count = sum(histogram[k] for k in ("QuantizeLinear", "DequantizeLinear"))
     meta = {
         "variant": args.variant,
+        "ort_version": onnxruntime.__version__,
         "source_onnx": str(args.onnx),
         "quant_format": "QDQ",
-        "activation_type": "QUInt8",
+        "activation_type": act_type_name,
+        "activation_symmetric": act_symmetric,
         "weight_type": "QInt8",
         "per_channel": True,
         "reduce_range": False,
@@ -584,7 +762,7 @@ def main() -> None:
         "qdq_node_count": int(qdq_count),
         "quant_census": validation,
         "op_histogram": dict(histogram),
-        "file_size_bytes": args.out.stat().st_size,
+        **_size_meta(args.onnx, args.out),
     }
     meta_path = args.meta or args.out.with_suffix(".quant_meta.json")
     meta_path.parent.mkdir(parents=True, exist_ok=True)

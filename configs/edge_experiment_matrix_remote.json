@@ -1,0 +1,261 @@
+{
+  "coco_root": "/home/ardeon/datasets/coco2017",
+  "num_select": 300,
+  "bundle_images": 200,
+  "checkpoints": {
+    "nano_384": {
+      "kind": "nano",
+      "resolution": 384,
+      "checkpoint": "/home/ardeon/datasets/weights/rf-detr-nano.pth"
+    },
+    "medium_384": {
+      "kind": "source",
+      "resolution": 384,
+      "checkpoint": "/home/ardeon/datasets/weights/rf-detr-medium.pth"
+    },
+    "stage2_384": {
+      "kind": "stage2",
+      "resolution": 384,
+      "checkpoint": "/home/ardeon/ComputerVision/PMDETR_agent_runs/pipeline_v2_20261111/stage2_svd_v2/stage2_dense_recovered.pth",
+      "base_checkpoint": "/home/ardeon/datasets/weights/rf-detr-medium.pth"
+    },
+    "stage2_576": {
+      "kind": "stage2",
+      "resolution": 576,
+      "checkpoint": "/home/ardeon/ComputerVision/PMDETR_agent_runs/pipeline_v2_20261111/stage2_svd_v2/stage2_dense_recovered.pth",
+      "base_checkpoint": "/home/ardeon/datasets/weights/rf-detr-medium.pth"
+    }
+  },
+  "experiments": [
+    {
+      "name": "nano_384_fp32_raw",
+      "model_key": "nano_384",
+      "group": "384",
+      "precision": "fp32",
+      "simplify": false,
+      "fold_layerscale": false,
+      "eager_attention": false,
+      "baseline": "medium_384_fp32_opt",
+      "nano_ref": "nano_384_fp32_raw",
+      "notes": "RF-DETR Nano 384 FP32 raw baseline"
+    },
+    {
+      "name": "nano_384_fp32_opt",
+      "model_key": "nano_384",
+      "group": "384",
+      "precision": "fp32",
+      "simplify": true,
+      "fold_layerscale": true,
+      "eager_attention": true,
+      "baseline": "medium_384_fp32_opt",
+      "nano_ref": "nano_384_fp32_opt",
+      "notes": "RF-DETR Nano 384 FP32 onnxsim + layerscale + eager"
+    },
+    {
+      "name": "nano_384_int8_dyn_raw",
+      "model_key": "nano_384",
+      "group": "384",
+      "precision": "int8_dynamic",
+      "quantize_from": "nano_384_fp32_raw",
+      "quant_variant": "int8_dynamic",
+      "dynamic_per_channel": true,
+      "vit_fusion": "none",
+      "baseline": "medium_384_fp32_opt",
+      "nano_ref": "nano_384_fp32_raw",
+      "notes": "RF-DETR Nano 384 Option A baseline"
+    },
+    {
+      "name": "nano_384_int8_dyn_ln_gelu",
+      "model_key": "nano_384",
+      "group": "384",
+      "precision": "int8_dynamic",
+      "quantize_from": "nano_384_fp32_opt",
+      "quant_variant": "int8_dynamic",
+      "dynamic_per_channel": true,
+      "vit_fusion": "ln_gelu",
+      "baseline": "medium_384_fp32_opt",
+      "nano_ref": "nano_384_fp32_opt",
+      "notes": "RF-DETR Nano 384 opt + SkipLN/BiasGelu + INT8 dynamic"
+    },
+    {
+      "name": "nano_384_int8_dyn_full",
+      "model_key": "nano_384",
+      "group": "384",
+      "precision": "int8_dynamic",
+      "quantize_from": "nano_384_fp32_opt",
+      "quant_variant": "int8_dynamic",
+      "dynamic_per_channel": true,
+      "vit_fusion": "full",
+      "quantize_attention": true,
+      "baseline": "medium_384_fp32_opt",
+      "nano_ref": "nano_384_fp32_opt",
+      "notes": "RF-DETR Nano 384 opt + QAttention + SkipLN/BiasGelu"
+    },
+    {
+      "name": "medium_384_fp32_opt",
+      "model_key": "medium_384",
+      "group": "384",
+      "precision": "fp32",
+      "simplify": true,
+      "fold_layerscale": true,
+      "eager_attention": true,
+      "baseline": "medium_384_fp32_opt",
+      "nano_ref": "nano_384_fp32_opt",
+      "notes": "Medium 384 FP32 unpruned anchor (onnxsim + layerscale + eager)"
+    },
+    {
+      "name": "medium_384_int8_dyn_ln_gelu",
+      "model_key": "medium_384",
+      "group": "384",
+      "precision": "int8_dynamic",
+      "quantize_from": "medium_384_fp32_opt",
+      "quant_variant": "int8_dynamic",
+      "dynamic_per_channel": true,
+      "vit_fusion": "ln_gelu",
+      "baseline": "medium_384_fp32_opt",
+      "nano_ref": "nano_384_int8_dyn_ln_gelu",
+      "notes": "Medium 384 unpruned INT8 dynamic + SkipLN/BiasGelu anchor"
+    },
+    {
+      "name": "stage2_384_fp32_raw",
+      "model_key": "stage2_384",
+      "group": "384",
+      "precision": "fp32",
+      "simplify": false,
+      "fold_layerscale": false,
+      "eager_attention": false,
+      "baseline": "medium_384_fp32_opt",
+      "nano_ref": "nano_384_fp32_raw",
+      "notes": "Stage2-SVD 384 FP32 raw anchor"
+    },
+    {
+      "name": "stage2_384_fp32_opt",
+      "model_key": "stage2_384",
+      "group": "384",
+      "precision": "fp32",
+      "simplify": true,
+      "fold_layerscale": true,
+      "eager_attention": true,
+      "baseline": "medium_384_fp32_opt",
+      "nano_ref": "nano_384_fp32_opt",
+      "notes": "Stage2-SVD 384 FP32 onnxsim + layerscale + eager"
+    },
+    {
+      "name": "stage2_384_int8_dyn_raw",
+      "model_key": "stage2_384",
+      "group": "384",
+      "precision": "int8_dynamic",
+      "quantize_from": "stage2_384_fp32_raw",
+      "quant_variant": "int8_dynamic",
+      "dynamic_per_channel": true,
+      "vit_fusion": "none",
+      "baseline": "medium_384_fp32_opt",
+      "nano_ref": "nano_384_int8_dyn_raw",
+      "notes": "Stage2-SVD 384 Option A baseline"
+    },
+    {
+      "name": "stage2_384_int8_dyn_ln_gelu",
+      "model_key": "stage2_384",
+      "group": "384",
+      "precision": "int8_dynamic",
+      "quantize_from": "stage2_384_fp32_opt",
+      "quant_variant": "int8_dynamic",
+      "dynamic_per_channel": true,
+      "vit_fusion": "ln_gelu",
+      "baseline": "medium_384_fp32_opt",
+      "nano_ref": "nano_384_int8_dyn_ln_gelu",
+      "notes": "Stage2-SVD 384 opt + SkipLN/BiasGelu + full INT8 dynamic"
+    },
+    {
+      "name": "stage2_384_int8_dyn_full",
+      "model_key": "stage2_384",
+      "group": "384",
+      "precision": "int8_dynamic",
+      "quantize_from": "stage2_384_fp32_opt",
+      "quant_variant": "int8_dynamic",
+      "dynamic_per_channel": true,
+      "vit_fusion": "full",
+      "quantize_attention": true,
+      "baseline": "medium_384_fp32_opt",
+      "nano_ref": "nano_384_int8_dyn_full",
+      "notes": "Stage2-SVD 384 opt + Attention/QAttention + SkipLN/BiasGelu"
+    },
+    {
+      "name": "stage2_576_fp32_raw",
+      "model_key": "stage2_576",
+      "group": "576",
+      "precision": "fp32",
+      "simplify": false,
+      "fold_layerscale": false,
+      "eager_attention": false,
+      "baseline": "stage2_576_fp32_raw",
+      "nano_ref": "nano_384_fp32_raw",
+      "notes": "Stage2-SVD 576 FP32 raw baseline"
+    },
+    {
+      "name": "stage2_576_fp32_opt",
+      "model_key": "stage2_576",
+      "group": "576",
+      "precision": "fp32",
+      "simplify": true,
+      "fold_layerscale": true,
+      "eager_attention": true,
+      "baseline": "stage2_576_fp32_raw",
+      "nano_ref": "nano_384_fp32_opt",
+      "notes": "Stage2-SVD 576 FP32 onnxsim + layerscale + eager"
+    },
+    {
+      "name": "stage2_576_int8_dyn_raw",
+      "model_key": "stage2_576",
+      "group": "576",
+      "precision": "int8_dynamic",
+      "quantize_from": "stage2_576_fp32_raw",
+      "quant_variant": "int8_dynamic",
+      "dynamic_per_channel": true,
+      "vit_fusion": "none",
+      "baseline": "stage2_576_fp32_raw",
+      "nano_ref": "nano_384_int8_dyn_raw",
+      "notes": "Stage2-SVD 576 Option A baseline (same bundle)"
+    },
+    {
+      "name": "stage2_576_int8_dyn_opt_none",
+      "model_key": "stage2_576",
+      "group": "576",
+      "precision": "int8_dynamic",
+      "quantize_from": "stage2_576_fp32_opt",
+      "quant_variant": "int8_dynamic",
+      "dynamic_per_channel": true,
+      "vit_fusion": "none",
+      "baseline": "stage2_576_fp32_raw",
+      "nano_ref": "nano_384_int8_dyn_raw",
+      "notes": "Stage2-SVD 576 onnxsim+layerscale+eager only, DynamicQuantizeMatMul"
+    },
+    {
+      "name": "stage2_576_int8_dyn_ln_gelu",
+      "model_key": "stage2_576",
+      "group": "576",
+      "precision": "int8_dynamic",
+      "quantize_from": "stage2_576_fp32_opt",
+      "quant_variant": "int8_dynamic",
+      "dynamic_per_channel": true,
+      "vit_fusion": "ln_gelu",
+      "baseline": "stage2_576_fp32_raw",
+      "nano_ref": "nano_384_int8_dyn_ln_gelu",
+      "notes": "Stage2-SVD 576 opt + SkipLN/BiasGelu + full INT8 dynamic"
+    },
+    {
+      "name": "stage2_576_int8_dyn_full",
+      "model_key": "stage2_576",
+      "group": "576",
+      "precision": "int8_dynamic",
+      "quantize_from": "stage2_576_fp32_opt",
+      "quant_variant": "int8_dynamic",
+      "dynamic_per_channel": true,
+      "vit_fusion": "full",
+      "quantize_attention": true,
+      "baseline": "stage2_576_fp32_raw",
+      "nano_ref": "nano_384_int8_dyn_full",
+      "notes": "Stage2-SVD 576 opt + Attention/QAttention + SkipLN/BiasGelu"
+    }
+  ]
+}

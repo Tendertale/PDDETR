@@ -103,9 +103,25 @@ def pin_process(cores) -> bool:
     return False
 
 
+def runtime_info() -> dict:
+    """Return ORT version, available EPs, and build info (best-effort)."""
+    build_info = None
+    if hasattr(ort, "get_build_info"):
+        try:
+            build_info = ort.get_build_info()
+        except Exception:
+            build_info = None
+    return {
+        "onnxruntime_version": getattr(ort, "__version__", None),
+        "available_providers": list(ort.get_available_providers()),
+        "build_info": build_info,
+    }
+
+
 def make_session(path, threads: int = 3, spinning: bool = False,
                  opt_level: str = "all", optimized_cache=None,
-                 worker_cores=None):
+                 worker_cores=None, profile_prefix=None,
+                 extra_config: dict | None = None, provider: str = "cpu"):
     """CPUExecutionProvider session tuned for Raspberry Pi 5 core isolation.
 
     Defaults to ``threads=3`` and ``spinning=False`` so ORT yields immediately
@@ -128,10 +144,23 @@ def make_session(path, threads: int = 3, spinning: bool = False,
     opts.add_session_config_entry(
         "session.intra_op.allow_spinning", "1" if spinning else "0"
     )
+    if extra_config:
+        for key, value in extra_config.items():
+            opts.add_session_config_entry(str(key), str(value))
     if optimized_cache:
         opts.optimized_model_filepath = str(optimized_cache)
+    if profile_prefix:
+        opts.enable_profiling = True
+        opts.profile_file_prefix = str(profile_prefix)
+    if provider == "cpu":
+        providers = ["CPUExecutionProvider"]
+    elif provider == "xnnpack":
+        providers = [("XnnpackExecutionProvider", {"intra_op_num_threads": str(int(threads))}),
+                     "CPUExecutionProvider"]
+    else:
+        raise ValueError(f"unknown provider {provider!r}; expected 'cpu' or 'xnnpack'")
     return ort.InferenceSession(str(path), sess_options=opts,
-                                providers=["CPUExecutionProvider"])
+                                providers=providers)
 
 
 def run_ortvalue(session, image_u8: np.ndarray):
@@ -171,8 +200,9 @@ def select_tier(logits: np.ndarray, complexity_score,
 class SplitEdgeRuntime:
     """Shared-encoder + router + per-pair decoder runtime for split_edge manifests."""
 
-    def __init__(self, manifest_path, route: str, threads: int = 4,
-                 spinning: bool = True, opt_level: str = "all"):
+    def __init__(self, manifest_path, route: str, threads: int = 3,
+                 spinning: bool = False, opt_level: str = "all",
+                 worker_cores=None):
         import json
 
         manifest_path = Path(manifest_path)
@@ -185,12 +215,15 @@ class SplitEdgeRuntime:
         self._pair_keys = list(self.manifest["routes"][route])
         base = manifest_path.parent
         self.encoder = make_session(base / self.manifest["encoder"]["file"],
-                                    threads, spinning, opt_level)
+                                    threads, spinning, opt_level,
+                                    worker_cores=worker_cores)
         self.router = make_session(base / self.manifest["router"]["file"],
-                                   threads, spinning, opt_level)
+                                   threads, spinning, opt_level,
+                                   worker_cores=worker_cores)
         self.decoders = {
             key: make_session(base / self.manifest["decoders"][key]["file"],
-                              threads, spinning, opt_level)
+                              threads, spinning, opt_level,
+                              worker_cores=worker_cores)
             for key in self._pair_keys
         }
         self.margin_threshold = float(self.manifest["router"]["margin_threshold"])

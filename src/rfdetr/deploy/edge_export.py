@@ -103,6 +103,30 @@ def encoder_parameter_count(model: nn.Module) -> int:
     return count_encoder_parameters(model)
 
 
+def model_parameter_breakdown(model: nn.Module) -> dict[str, int]:
+    """Return parameter counts broken down by encoder, projector, decoder, and other."""
+    total_params = sum(p.numel() for p in model.parameters())
+    encoder_params = encoder_parameter_count(model)
+
+    backbone = getattr(model, "backbone", None)
+    projector = getattr(backbone, "projector", None)
+    if projector is None and isinstance(backbone, (nn.Sequential, nn.ModuleList)) and len(backbone) > 0:
+        projector = getattr(backbone[0], "projector", None)
+    projector_params = sum(p.numel() for p in projector.parameters()) if projector is not None else 0
+
+    transformer = getattr(model, "transformer", None)
+    decoder_params = sum(p.numel() for p in transformer.parameters()) if transformer is not None else 0
+
+    other_params = total_params - encoder_params - projector_params - decoder_params
+    return {
+        "total_params": total_params,
+        "encoder_params": encoder_params,
+        "projector_params": projector_params,
+        "decoder_params": decoder_params,
+        "other_params": other_params,
+    }
+
+
 @torch.no_grad()
 def bake_position_encoding(model: nn.Module, resolution: int) -> dict:
     """Evaluate ``interpolate_pos_encoding`` eagerly and pin it as a buffer.
@@ -153,6 +177,114 @@ def fold_normalization_into_patch_conv(model: nn.Module,
     return {"mean": list(mean), "std": list(std)}
 
 
+@torch.no_grad()
+def fold_layerscale_into_linear(model: nn.Module) -> dict:
+    """Fold LayerScale ``lambda1`` into preceding Linear weights/biases and replace with Identity."""
+    backbone = _dinov2_backbone(model)
+    encoder = getattr(backbone, "encoder", None)
+    layers = getattr(encoder, "layer", None)
+    if layers is None:
+        return {"folded_layers": 0, "folded_scales": 0}
+
+    folded_layers = 0
+    folded_scales = 0
+    for layer in layers:
+        attn_out = getattr(getattr(layer, "attention", None), "output", None)
+        attn_linear = getattr(attn_out, "dense", None)
+        mlp = getattr(layer, "mlp", None)
+        mlp_linear = getattr(mlp, "fc2", None) or getattr(mlp, "weights_out", None)
+
+        layer_folded = False
+        for scale_attr, linear in (("layer_scale1", attn_linear), ("layer_scale2", mlp_linear)):
+            scale = getattr(layer, scale_attr, None)
+            if scale is None or isinstance(scale, nn.Identity) or not hasattr(scale, "lambda1"):
+                continue
+            if linear is None:
+                continue
+            lam = scale.lambda1.detach()
+            if lam.ndim != 1 or linear.out_features != lam.numel():
+                raise ValueError(
+                    f"LayerScale dimension {tuple(lam.shape)} does not match "
+                    f"Linear out_features={linear.out_features}"
+                )
+            linear.weight.data.mul_(lam.to(dtype=linear.weight.dtype, device=linear.weight.device).view(-1, 1))
+            if linear.bias is not None:
+                linear.bias.data.mul_(lam.to(dtype=linear.bias.dtype, device=linear.bias.device))
+            setattr(layer, scale_attr, nn.Identity())
+            folded_scales += 1
+            layer_folded = True
+        if layer_folded:
+            folded_layers += 1
+
+    return {"folded_layers": folded_layers, "folded_scales": folded_scales}
+
+
+@torch.no_grad()
+def convert_dinov2_sdpa_to_eager(model: nn.Module) -> dict:
+    """Replace DINOv2 SDPA attention blocks with eager attention in-place.
+
+    Preserves pruned ``qk_head_size``, ``value_head_size``, and ``all_head_size``
+    on Stage 2 heterogeneous-width models while exposing explicit
+    ``MatMul -> Div -> Softmax -> MatMul`` subgraphs needed by ORT ViT fusion.
+    """
+    from rfdetr.models.backbone.dinov2_with_windowed_attn import (
+        Dinov2WithRegistersAttention,
+        Dinov2WithRegistersSdpaAttention,
+        Dinov2WithRegistersSdpaSelfAttention,
+        Dinov2WithRegistersSelfAttention,
+    )
+
+    backbone = _dinov2_backbone(model)
+    encoder = getattr(backbone, "encoder", None)
+    layers = getattr(encoder, "layer", None)
+    if layers is None:
+        return {"converted_blocks": [], "converted_count": 0, "heterogeneous_head_blocks": []}
+
+    converted_blocks: list[int] = []
+    heterogeneous_blocks: list[int] = []
+    for idx, layer in enumerate(layers):
+        attn_group = getattr(layer, "attention", None)
+        self_attn = getattr(attn_group, "attention", None)
+        if attn_group is None or self_attn is None:
+            continue
+        if int(self_attn.qk_head_size) != int(self_attn.value_head_size) or (
+            int(self_attn.qk_head_size) * int(self_attn.num_attention_heads)
+            != int(backbone.config.hidden_size)
+        ):
+            heterogeneous_blocks.append(idx)
+
+        if isinstance(attn_group, Dinov2WithRegistersSdpaAttention) or isinstance(
+            self_attn, Dinov2WithRegistersSdpaSelfAttention
+        ):
+            eager_group = Dinov2WithRegistersAttention(backbone.config)
+            eager_self = Dinov2WithRegistersSelfAttention(backbone.config)
+            eager_self.num_attention_heads = int(self_attn.num_attention_heads)
+            eager_self.attention_head_size = int(self_attn.attention_head_size)
+            eager_self.all_head_size = int(self_attn.all_head_size)
+            eager_self.qk_head_size = int(self_attn.qk_head_size)
+            eager_self.value_head_size = int(self_attn.value_head_size)
+            eager_self.query = self_attn.query
+            eager_self.key = self_attn.key
+            eager_self.value = self_attn.value
+            eager_self.dropout = self_attn.dropout
+
+            eager_group.attention = eager_self
+            eager_group.output = attn_group.output
+            eager_group.pruned_heads = set(getattr(attn_group, "pruned_heads", set()))
+            if getattr(attn_group, "_structured_pruned", False):
+                eager_group._structured_pruned = True
+            layer.attention = eager_group
+            converted_blocks.append(idx)
+
+    if getattr(backbone, "config", None) is not None:
+        backbone.config._attn_implementation = "eager"
+    return {
+        "converted_blocks": converted_blocks,
+        "converted_count": len(converted_blocks),
+        "heterogeneous_head_blocks": heterogeneous_blocks,
+    }
+
+
 class EdgeExportWrapper(nn.Module):
     """uint8 NHWC RGB input -> (boxes, logits) via ``forward_export``."""
 
@@ -166,39 +298,69 @@ class EdgeExportWrapper(nn.Module):
         return pred_boxes, pred_logits
 
 
-def export_edge_onnx(model: nn.Module, resolution: int, output_file: str | Path,
-                     device: torch.device) -> Path:
-    """Export the wrapped model to a static-shape, batch-1, opset-17 ONNX graph."""
-    import inspect
+def _count_unknown_shapes(onnx_model) -> int:
+    unknown = 0
+    for vi in onnx_model.graph.value_info:
+        t = vi.type.tensor_type
+        if not t.HasField("shape") or any(
+            not d.HasField("dim_value") or d.dim_value <= 0 for d in t.shape.dim
+        ):
+            unknown += 1
+    return unknown
 
-    wrapper = EdgeExportWrapper(model).to(device).eval()
-    dummy = torch.zeros(1, resolution, resolution, 3, dtype=torch.uint8, device=device)
-    export_kwargs = {}
-    if "dynamo" in inspect.signature(torch.onnx.export).parameters:
-        export_kwargs["dynamo"] = False
-    output_file = Path(output_file)
-    output_file.parent.mkdir(parents=True, exist_ok=True)
-    torch.onnx.export(
-        wrapper,
-        (dummy,),
-        str(output_file),
-        input_names=["images"],
-        output_names=["boxes", "logits"],
-        export_params=True,
-        keep_initializers_as_inputs=False,
-        do_constant_folding=True,
-        verbose=False,
-        opset_version=OPSET_VERSION,
-        dynamic_axes=None,
-        **export_kwargs,
-    )
 
+def simplify_onnx_file(output_file: str | Path) -> dict:
+    """Run ``onnxsim.simplify`` in-place on a static-shape ONNX file."""
     import onnx
 
-    onnx_model = onnx.load(str(output_file))
-    onnx.checker.check_model(onnx_model)
-    onnx.shape_inference.infer_shapes(onnx_model)
-    return output_file
+    try:
+        import onnxsim
+    except ImportError as exc:
+        raise ImportError(
+            "onnxsim is required when simplify=True; install it via `pip install onnxsim`."
+        ) from exc
+
+    output_file = Path(output_file)
+    model = onnx.load(str(output_file))
+    nodes_before = len(model.graph.node)
+    unknown_before = _count_unknown_shapes(onnx.shape_inference.infer_shapes(model))
+
+    model_opt, check_ok = onnxsim.simplify(
+        model,
+        check_n=0,
+        perform_optimization=False,
+        dynamic_input_shape=False,
+    )
+    if not check_ok:
+        raise RuntimeError(f"onnxsim validation failed for {output_file}")
+    onnx.checker.check_model(model_opt)
+    model_opt = onnx.shape_inference.infer_shapes(model_opt)
+    onnx.save(model_opt, str(output_file))
+
+    stats = {
+        "nodes_before": nodes_before,
+        "nodes_after": len(model_opt.graph.node),
+        "unknown_shapes_before": unknown_before,
+        "unknown_shapes_after": _count_unknown_shapes(model_opt),
+    }
+    print(
+        f"[export] simplify {output_file.name}: "
+        f"nodes {stats['nodes_before']}->{stats['nodes_after']}, "
+        f"unknown_shapes {stats['unknown_shapes_before']}->{stats['unknown_shapes_after']}",
+        flush=True,
+    )
+    return stats
+
+
+def export_edge_onnx(model: nn.Module, resolution: int, output_file: str | Path,
+                     device: torch.device, *, simplify: bool = False) -> Path:
+    """Export the wrapped model to a static-shape, batch-1, opset-17 ONNX graph."""
+    wrapper = EdgeExportWrapper(model).to(device).eval()
+    dummy = torch.zeros(1, resolution, resolution, 3, dtype=torch.uint8, device=device)
+    return _export_graph(
+        wrapper, (dummy,), Path(output_file),
+        ["images"], ["boxes", "logits"], device, simplify=simplify,
+    )
 
 
 class _SplitEncoderWrapper(nn.Module):
@@ -252,7 +414,7 @@ class _SplitRouterWrapper(nn.Module):
 
 def _export_graph(wrapper: nn.Module, inputs: tuple, output_file: Path,
                   input_names: list[str], output_names: list[str],
-                  device: torch.device) -> Path:
+                  device: torch.device, *, simplify: bool = False) -> Path:
     import inspect
 
     import onnx
@@ -281,6 +443,8 @@ def _export_graph(wrapper: nn.Module, inputs: tuple, output_file: Path,
     onnx_model = onnx.load(str(output_file))
     onnx.checker.check_model(onnx_model)
     onnx.shape_inference.infer_shapes(onnx_model)
+    if simplify:
+        simplify_onnx_file(output_file)
     return output_file
 
 
@@ -291,7 +455,8 @@ def export_split_edge_onnx(model: nn.Module, inference_policy: nn.Module,
                            routes=None,
                            margin_threshold: float,
                            complexity_bypass_threshold: float | None,
-                           metadata=None) -> Path:
+                           metadata=None,
+                           simplify: bool = False) -> Path:
     """Export shared encoder + router + fixed-pair decoders as separate graphs.
 
     ``model`` must already be in export mode with the position encoding baked
@@ -311,12 +476,12 @@ def export_split_edge_onnx(model: nn.Module, inference_policy: nn.Module,
 
     encoder_path = _export_graph(
         _SplitEncoderWrapper(model), (dummy,), out_dir / "encoder.onnx",
-        ["images"], feat_names, device)
+        ["images"], feat_names, device, simplify=simplify)
 
     router = getattr(inference_policy, "router", inference_policy)
     router_path = _export_graph(
         _SplitRouterWrapper(router), (srcs[0],), out_dir / "router.onnx",
-        ["feat_0"], ["logits", "complexity_score"], device)
+        ["feat_0"], ["logits", "complexity_score"], device, simplify=simplify)
 
     unique_pairs = sorted({(int(d), int(q)) for d, q in pairs})
     decoders: dict[str, dict[str, object]] = {}
@@ -324,7 +489,8 @@ def export_split_edge_onnx(model: nn.Module, inference_policy: nn.Module,
         key = f"d{depth}_q{query}"
         path = _export_graph(
             _SplitDecoderWrapper(model, poss, depth, query), tuple(srcs),
-            out_dir / f"decoder_{key}.onnx", feat_names, ["boxes", "logits"], device)
+            out_dir / f"decoder_{key}.onnx", feat_names, ["boxes", "logits"],
+            device, simplify=simplify)
         decoders[key] = {"file": path.name, "depth": depth, "query": query}
 
     files = {"encoder": encoder_path.name, "router": router_path.name,
