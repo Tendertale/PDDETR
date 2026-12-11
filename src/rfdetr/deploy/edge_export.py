@@ -30,6 +30,7 @@ IMAGENET_STD = (0.229, 0.224, 0.225)
 OPSET_VERSION = 17
 
 _MODEL_KINDS = ("source", "nano", "stage1", "stage2")
+_MODEL_FAMILIES = ("medium", "nano")
 
 
 def sha256_file(path: str | Path) -> str:
@@ -41,16 +42,19 @@ def sha256_file(path: str | Path) -> str:
 
 
 def build_edge_model(kind: str, checkpoint: str | Path, device: torch.device,
-                     base_checkpoint: str | Path | None = None):
+                     base_checkpoint: str | Path | None = None,
+                     family: str = "medium"):
     """Build the detector for ``kind`` and load weights.
 
     ``source``/``nano`` load ``checkpoint`` directly (Medium / Nano family).
-    ``stage1``/``stage2`` build the Medium base first, then apply the dense
-    recovery checkpoint through the encoder-pruning loaders so the pruned
-    shapes are reconstructed before the strict state load.
+    ``stage1``/``stage2`` build the user-specified base family (``family``,
+    default ``"medium"``), then apply the dense recovery checkpoint through the
+    encoder-pruning loaders so pruned shapes are reconstructed before strict load.
     """
     if kind not in _MODEL_KINDS:
         raise ValueError(f"kind must be one of {_MODEL_KINDS}, got {kind!r}")
+    if family not in _MODEL_FAMILIES:
+        raise ValueError(f"family must be one of {_MODEL_FAMILIES}, got {family!r}")
     from rfdetr.config import RFDETRMediumConfig, RFDETRNanoConfig
     from rfdetr.main import populate_args
     from rfdetr.models import build_model
@@ -59,7 +63,8 @@ def build_edge_model(kind: str, checkpoint: str | Path, device: torch.device,
         load_stage2_checkpoint,
     )
 
-    config_cls = RFDETRNanoConfig if kind == "nano" else RFDETRMediumConfig
+    resolved_family = "nano" if kind == "nano" else family
+    config_cls = RFDETRNanoConfig if resolved_family == "nano" else RFDETRMediumConfig
     base = Path(base_checkpoint) if base_checkpoint is not None else Path(checkpoint)
     no_base = kind in {"stage1", "stage2"} and base_checkpoint is None
     args = populate_args(**config_cls(
@@ -84,6 +89,8 @@ def build_edge_model(kind: str, checkpoint: str | Path, device: torch.device,
         model, payload = load_stage1_checkpoint(str(checkpoint), model, device)
     elif kind == "stage2":
         model, payload = load_stage2_checkpoint(str(checkpoint), model, device)
+    if payload is not None and payload.get("decoder_layers") is not None:
+        args.dec_layers = int(payload["decoder_layers"])
 
     model.to(device).eval()
     for parameter in model.parameters():

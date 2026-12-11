@@ -16,6 +16,7 @@ import sys
 import time
 import traceback
 from collections.abc import Mapping, Sequence
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Callable
 
@@ -26,9 +27,11 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
-from rfdetr.config import RFDETRMediumConfig
+from rfdetr.config import RFDETRMediumConfig, RFDETRNanoConfig
 from rfdetr.datasets.coco import CocoDetection, make_coco_transforms_square_div_64
-from rfdetr.models import build_criterion_and_postprocessors
+from rfdetr.main import populate_args
+from rfdetr.models import build_criterion_and_postprocessors, build_model
+from rfdetr.models.backbone.encoder_distill import gt_anchored_positive_soft_kd
 from rfdetr.models.backbone.encoder_iterative import (
     MLPWidthLatencyLUT,
     Stage1Budget,
@@ -51,17 +54,21 @@ from rfdetr.models.backbone.encoder_feasibility import (
 from rfdetr.models.backbone.encoder_motivation import assert_small_reference
 from rfdetr.models.backbone.encoder_pruning import (
     build_stage1_dense_model,
+    compressed_encoder_stage,
     count_encoder_parameters,
     encoder_macs,
+    load_compressed_encoder_checkpoint,
     load_stage1_checkpoint,
     prune_encoder,
     save_stage1_checkpoint,
+    truncate_decoder_layers,
     validate_stage1_dense_structure,
 )
 from rfdetr.models.backbone.encoder_scores import nvit_mlp_channel_scores
 from rfdetr.util.get_param_dicts import get_param_dict
 from rfdetr.util.experiment_tracking import tracked_entrypoint
 from rfdetr.util.training_progress import TrainingProgress
+from rfdetr.util.utils import ModelEma
 from rfdetr.util.wandb_logger import (
     EncoderWandbLogger,
     get_active_wandb_logger,
@@ -94,13 +101,28 @@ def _require(config: Mapping[str, Any], names: Sequence[str]) -> None:
         raise ValueError("Fill required config fields before this action: " + ", ".join(missing))
 
 
-SUPPORTED_RESOLUTIONS = frozenset({384, 448, 576})
+SUPPORTED_RESOLUTIONS = frozenset({384, 416, 448, 576})
+SUPPORTED_MODEL_FAMILIES = frozenset({"rfdetr_medium", "rfdetr_nano"})
+
+
+def _model_family(config: Mapping[str, Any]) -> str:
+    """Return validated model family (defaulting to rfdetr_medium for legacy callers)."""
+    family = str((config.get("model") or {}).get("family") or "rfdetr_medium")
+    if family not in SUPPORTED_MODEL_FAMILIES:
+        raise ValueError(
+            f"Unsupported model.family={family!r}; expected one of {sorted(SUPPORTED_MODEL_FAMILIES)}"
+        )
+    return family
+
+
+def _expected_source_resolution(family: str) -> int:
+    return 384 if family == "rfdetr_nano" else 576
 
 
 def validate_supported_resolution(resolution: Any, *, divisor: int = 32) -> int:
-    """Validate an encoder input resolution in {384, 448, 576} divisible by patch_size*num_windows."""
+    """Validate an encoder input resolution in {384, 416, 448, 576} divisible by patch_size*num_windows."""
     if isinstance(resolution, bool):
-        raise ValueError("model.resolution must be an integer in {384, 448, 576}")
+        raise ValueError("model.resolution must be an integer in {384, 416, 448, 576}")
     value = int(resolution)
     if value not in SUPPORTED_RESOLUTIONS or value % divisor != 0:
         raise ValueError(
@@ -108,6 +130,144 @@ def validate_supported_resolution(resolution: Any, *, divisor: int = 32) -> int:
             f"divisible by {divisor}"
         )
     return value
+
+
+def _validate_optional_decoder_layers(model_cfg: Mapping[str, Any]) -> int | None:
+    """Validate optional ``model.decoder_layers`` in [1, 4]."""
+    raw = model_cfg.get("decoder_layers")
+    if raw is None:
+        return None
+    if type(raw) is not int or raw < 1 or raw > 4:
+        raise ValueError("model.decoder_layers must be an integer in [1, 4]")
+    return int(raw)
+
+
+def _validate_output_kd(output_kd: Any) -> None:
+    if output_kd is None:
+        return
+    if not isinstance(output_kd, Mapping):
+        raise ValueError("recovery.output_kd must be an object")
+    mode = output_kd.get("mode", "legacy_pseudo")
+    if mode not in ("legacy_pseudo", "gt_anchored_pos_soft"):
+        raise ValueError("recovery.output_kd.mode must be legacy_pseudo or gt_anchored_pos_soft")
+    common_keys = {"enabled", "mode", "weight", "score_threshold"}
+    mode_keys = (
+        {"cls_weight", "hs_weight", "temperature", "iou_threshold", "only_when_teacher_better"}
+        if mode == "gt_anchored_pos_soft" else {"max_pseudo", "min_box_area"}
+    )
+    if unknown := set(output_kd) - common_keys - mode_keys:
+        raise ValueError(f"Unsupported recovery.output_kd fields for {mode}: {sorted(unknown)}")
+    if "enabled" in output_kd and type(output_kd["enabled"]) is not bool:
+        raise ValueError("recovery.output_kd.enabled must be true or false")
+
+    for name in ("weight", "min_box_area", "cls_weight", "hs_weight",
+                 "temperature", "iou_threshold", "score_threshold"):
+        if name in output_kd:
+            value = output_kd[name]
+            if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+                raise ValueError(f"recovery.output_kd.{name} must be finite and nonnegative")
+    threshold = output_kd.get("score_threshold", 0.3)
+    if mode == "gt_anchored_pos_soft":
+        if threshold >= 1:
+            raise ValueError("recovery.output_kd.score_threshold must be in [0, 1)")
+        if output_kd.get("iou_threshold", 0.5) > 1:
+            raise ValueError("recovery.output_kd.iou_threshold must be in [0, 1]")
+        if output_kd.get("temperature", 2.0) <= 0:
+            raise ValueError("recovery.output_kd.temperature must be positive")
+        if output_kd.get("cls_weight", 1.0) + output_kd.get("hs_weight", 0.5) <= 0:
+            raise ValueError("recovery.output_kd requires at least one positive cls_weight or hs_weight")
+        if type(output_kd.get("only_when_teacher_better", False)) is not bool:
+            raise ValueError("recovery.output_kd.only_when_teacher_better must be true or false")
+        return
+
+    if not 0 < threshold < 1:
+        raise ValueError("recovery.output_kd.score_threshold must be in (0, 1)")
+    if ("max_pseudo" in output_kd
+            and (type(output_kd["max_pseudo"]) is not int or output_kd["max_pseudo"] < 1)):
+        raise ValueError("recovery.output_kd.max_pseudo must be a positive integer")
+    if output_kd.get("enabled") is True:
+        for required_key in ("weight", "score_threshold", "max_pseudo"):
+            if output_kd.get(required_key) is None:
+                raise ValueError(f"recovery.output_kd.{required_key} is required when output_kd.enabled=true")
+
+
+def _needs_recovery_teacher(recovery: Mapping[str, Any]) -> bool:
+    return (float(recovery["lambda_feature_recovery"]) > 0
+            or (recovery.get("output_kd") or {}).get("enabled") is True)
+
+
+def _validate_teacher_config(config: Mapping[str, Any]) -> None:
+    recovery = config["recovery"]
+    feature_weight = recovery["lambda_feature_recovery"]
+    if (type(feature_weight) not in (int, float)
+            or not math.isfinite(feature_weight) or feature_weight < 0):
+        raise ValueError("recovery.lambda_feature_recovery must be finite and nonnegative")
+    teacher = config.get("teacher", {})
+    if not isinstance(teacher, Mapping):
+        raise ValueError("teacher must be an object")
+    family = teacher.get("family")
+    if family is not None and family not in ("rfdetr_medium", "rfdetr_nano"):
+        raise ValueError("teacher.family must be rfdetr_medium or rfdetr_nano")
+    needed = _needs_recovery_teacher(recovery)
+    checkpoint = teacher.get("checkpoint", "same_as_model_checkpoint")
+    if checkpoint in (None, "none"):
+        if needed:
+            raise ValueError("teacher.checkpoint must select weights when feature recovery or output KD is enabled")
+    elif checkpoint != "same_as_model_checkpoint":
+        if not isinstance(checkpoint, str) or not checkpoint.strip():
+            raise ValueError("teacher.checkpoint must select a model checkpoint, a file path, or none")
+        if not Path(checkpoint).is_file():
+            raise ValueError(f"teacher.checkpoint does not exist: {checkpoint}")
+    if not needed:
+        return
+    if teacher.get("mode", "eval") != "eval" or teacher.get("no_grad", True) is not True:
+        raise ValueError("Recovery requires an eval/no_grad teacher")
+    if float(feature_weight) > 0:
+        epsilon = teacher.get("feature_eps", 1e-6)
+        if (teacher.get("feature_taps", "actual_four_encoder_outputs") != "actual_four_encoder_outputs"
+                or teacher.get("feature_loss", "relative_mse") != "relative_mse"
+                or type(epsilon) not in (int, float) or not math.isfinite(epsilon) or epsilon <= 0):
+            raise ValueError("Feature recovery requires four Encoder outputs, relative_mse and positive feature_eps")
+    if teacher.get("resolution") is not None:
+        if validate_supported_resolution(teacher["resolution"]) < int(config["model"]["resolution"]):
+            raise ValueError("teacher.resolution must be >= model.resolution")
+
+
+def _validate_recovery_extras(recovery: Mapping[str, Any]) -> None:
+    """Validate trainable scope, optional LRs, EMA settings, and output KD config."""
+    scope = recovery.get("trainable_scope", "encoder_only")
+    if (int(recovery["epochs"]) < 1 or int(recovery["batch_size"]) < 1
+            or int(recovery["grad_accum_steps"]) < 1
+            or scope not in {"encoder_only", "encoder_decoder", "full"}):
+        raise ValueError("Recovery requires positive epochs/batch/accumulation and a known trainable_scope")
+    if scope in {"encoder_decoder", "full"}:
+        raw_dec_lr = recovery.get("lr_decoder")
+        if (raw_dec_lr is None or isinstance(raw_dec_lr, bool)
+                or not math.isfinite(float(raw_dec_lr)) or float(raw_dec_lr) <= 0):
+            raise ValueError("recovery.lr_decoder must be positive when trainable_scope is encoder_decoder or full")
+    for lr_key in ("lr_projector", "lr_heads"):
+        raw_lr = recovery.get(lr_key)
+        if raw_lr is not None and (
+            isinstance(raw_lr, bool) or not math.isfinite(float(raw_lr)) or float(raw_lr) <= 0
+        ):
+            raise ValueError(f"recovery.{lr_key} must be finite and positive when set")
+    ema_cfg = recovery.get("ema")
+    if ema_cfg is not None:
+        if not isinstance(ema_cfg, Mapping) or set(ema_cfg) - {"enabled", "decay", "tau"}:
+            raise ValueError("recovery.ema may contain enabled, decay, tau only")
+        if "enabled" in ema_cfg and type(ema_cfg["enabled"]) is not bool:
+            raise ValueError("recovery.ema.enabled must be true or false")
+        if "decay" in ema_cfg and (
+            not isinstance(ema_cfg["decay"], (int, float)) or isinstance(ema_cfg["decay"], bool)
+            or not math.isfinite(float(ema_cfg["decay"])) or not 0 < float(ema_cfg["decay"]) < 1
+        ):
+            raise ValueError("recovery.ema.decay must be in (0, 1)")
+        if "tau" in ema_cfg and (
+            not isinstance(ema_cfg["tau"], (int, float)) or isinstance(ema_cfg["tau"], bool)
+            or not math.isfinite(float(ema_cfg["tau"])) or float(ema_cfg["tau"]) < 0
+        ):
+            raise ValueError("recovery.ema.tau must be finite and nonnegative")
+    _validate_output_kd(recovery.get("output_kd"))
 
 
 def _normalize_action(value: str) -> str:
@@ -300,12 +460,13 @@ def _validate_config(config: Mapping[str, Any], action: str) -> None:
     if type(config["seed"]) is not int:
         raise ValueError("seed must be an integer")
     model = config["model"]
-    if (model.get("family") != "rfdetr_medium" or model.get("encoder") != "dinov2_small"
+    if (model.get("family") not in SUPPORTED_MODEL_FAMILIES or model.get("encoder") != "dinov2_small"
             or model.get("fixed_heads") is not True or model.get("prune_qk") is not False
             or model.get("prune_v") is not False or model.get("preserve_four_outputs") is not True
             or model.get("preserve_projector") is not True or model.get("preserve_decoder") is not True):
-        raise ValueError("Stage 1 supports only fixed-head RF-DETR Medium / DINOv2 Small MLP pruning")
+        raise ValueError("Stage 1 supports only fixed-head RF-DETR Medium / Nano / DINOv2 Small MLP pruning")
     validate_supported_resolution(model["resolution"])
+    _validate_optional_decoder_layers(model)
     runtime = config["runtime"]
     if runtime["precision"] != "FP32":
         raise ValueError("Stage 1 training/evaluation currently requires precision=FP32")
@@ -425,25 +586,11 @@ def _validate_config(config: Mapping[str, Any], action: str) -> None:
     if action in {"distill", "run-all"}:
         _require(config, ["coco_root", "training_data.split", "training_data.shuffle",
                           "training_data.transform", "training_data.num_workers",
-                          "teacher.checkpoint", "teacher.mode", "teacher.no_grad",
-                          "teacher.feature_taps", "teacher.feature_loss", "teacher.feature_eps",
                           "recovery.enabled", "recovery.epochs", "recovery.batch_size", "recovery.grad_accum_steps",
                           "recovery.lr_encoder", "recovery.weight_decay", "recovery.layer_decay",
                           "recovery.component_decay", "recovery.betas", "recovery.eps",
                           "recovery.amsgrad", "recovery.clip_max_norm", "recovery.warmup_epochs",
                           "recovery.lambda_feature_recovery"])
-        if (config["teacher"].get("checkpoint") != "same_as_model_checkpoint"
-                or config["teacher"].get("mode") != "eval"
-                or config["teacher"].get("no_grad") is not True
-                or config["teacher"].get("feature_taps") != "actual_four_encoder_outputs"
-                or config["teacher"].get("feature_loss") != "relative_mse"
-                or not math.isfinite(float(config["teacher"]["feature_eps"]))
-                or float(config["teacher"]["feature_eps"]) <= 0):
-            raise ValueError("Stage 1 uses the frozen source detector as an eval/no_grad four-tap teacher")
-        if config["teacher"].get("resolution") is not None:
-            t_res = validate_supported_resolution(config["teacher"]["resolution"])
-            if t_res < int(config["model"]["resolution"]):
-                raise ValueError("teacher.resolution must be >= model.resolution")
         if config["training_data"]["split"] != "train2017":
             raise ValueError("Stage 1 recovery uses the full train2017 data stream")
         if (config["training_data"].get("shuffle") is not True
@@ -462,15 +609,8 @@ def _validate_config(config: Mapping[str, Any], action: str) -> None:
         if (config["recovery"].get("init_checkpoint") is not None
                 and not str(config["recovery"]["init_checkpoint"]).strip()):
             raise ValueError("recovery.init_checkpoint must be a non-empty checkpoint path when set")
-        scope = config["recovery"].get("trainable_scope", "encoder_only")
-        if (int(config["recovery"]["epochs"]) < 1 or int(config["recovery"]["batch_size"]) < 1
-                or int(config["recovery"]["grad_accum_steps"]) < 1
-                or scope not in {"encoder_only", "encoder_decoder"}):
-            raise ValueError("Stage 1 recovery requires positive epochs, batch size 1, and a known trainable_scope")
-        if scope == "encoder_decoder":
-            _require(config, ["recovery.lr_decoder"])
-            if not math.isfinite(float(config["recovery"]["lr_decoder"])) or float(config["recovery"]["lr_decoder"]) <= 0:
-                raise ValueError("recovery.lr_decoder must be positive when trainable_scope=encoder_decoder")
+        _validate_recovery_extras(config["recovery"])
+        _validate_teacher_config(config)
         if (config["recovery"].get("optimizer") != "AdamW"
                 or config["recovery"].get("schedule") != "cosine"
                 or config["recovery"].get("freeze_structure") is not True):
@@ -488,29 +628,6 @@ def _validate_config(config: Mapping[str, Any], action: str) -> None:
                     and (not isinstance(scale, (int, float)) or isinstance(scale, bool)
                          or not math.isfinite(float(scale)) or float(scale) <= 0)):
                 raise ValueError("recovery.resume_overrides.resume_lr_scale must be a finite positive number")
-        output_kd = config["recovery"].get("output_kd")
-        if output_kd is not None:
-            if not isinstance(output_kd, Mapping) or set(output_kd) - {
-                    "enabled", "weight", "score_threshold", "max_pseudo"}:
-                raise ValueError("recovery.output_kd may contain enabled, weight, score_threshold, max_pseudo")
-            if ("enabled" in output_kd and type(output_kd["enabled"]) is not bool):
-                raise ValueError("recovery.output_kd.enabled must be true or false")
-            if "weight" in output_kd and (not isinstance(output_kd["weight"], (int, float))
-                                          or isinstance(output_kd["weight"], bool)
-                                          or not math.isfinite(float(output_kd["weight"]))
-                                          or float(output_kd["weight"]) < 0):
-                raise ValueError("recovery.output_kd.weight must be finite and nonnegative")
-            if ("score_threshold" in output_kd
-                    and (not isinstance(output_kd["score_threshold"], (int, float))
-                         or isinstance(output_kd["score_threshold"], bool)
-                         or not 0 < float(output_kd["score_threshold"]) < 1)):
-                raise ValueError("recovery.output_kd.score_threshold must be in (0, 1)")
-            if ("max_pseudo" in output_kd
-                    and (type(output_kd["max_pseudo"]) is not int or output_kd["max_pseudo"] < 1)):
-                raise ValueError("recovery.output_kd.max_pseudo must be a positive integer")
-            if output_kd.get("enabled") is True:
-                _require(config, ["recovery.output_kd.weight", "recovery.output_kd.score_threshold",
-                                  "recovery.output_kd.max_pseudo"])
     if action in {"evaluate-before", "evaluate-after", "evaluate-epochs", "run-all"}:
         _require(config, ["coco_root", "evaluation.dataset", "evaluation.image_limit"])
         if "max_absolute_ap_drop" not in config["evaluation"]:
@@ -555,7 +672,9 @@ def _device_name(device: torch.device) -> str:
 
 
 def _source_config(config: Mapping[str, Any], device: torch.device) -> dict[str, Any]:
-    model_config = RFDETRMediumConfig(
+    family = _model_family(config)
+    config_cls = RFDETRNanoConfig if family == "rfdetr_nano" else RFDETRMediumConfig
+    model_config = config_cls(
         pretrain_weights=str(Path(config["model_checkpoint"]).resolve()),
         device=device.type,
     ).model_dump()
@@ -564,14 +683,17 @@ def _source_config(config: Mapping[str, Any], device: torch.device) -> dict[str,
 
 def _load_source(config: Mapping[str, Any], device: torch.device,
                  resolution: int | None = None):
-    model, backbone, args, incompatible = load_detector(Path(config["model_checkpoint"]), device)
+    family = _model_family(config)
+    model, backbone, args, incompatible = load_detector(
+        Path(config["model_checkpoint"]), device, family=family)
     if incompatible["missing"] or incompatible["unexpected"]:
         raise RuntimeError(
             "Source detector checkpoint is incomplete or incompatible: "
             f"missing={incompatible['missing'][:8]}, unexpected={incompatible['unexpected'][:8]}"
         )
-    if int(args.resolution) != 576:
-        raise ValueError("Loaded RF-DETR Medium source detector resolution must be 576")
+    expected_res = _expected_source_resolution(family)
+    if int(args.resolution) != expected_res:
+        raise ValueError(f"Loaded {family} source detector resolution must be {expected_res}, got {args.resolution}")
     divisor = int(args.patch_size) * int(args.num_windows)
     raw_res = config["model"]["resolution"] if resolution is None else resolution
     target_resolution = validate_supported_resolution(raw_res, divisor=divisor)
@@ -579,6 +701,57 @@ def _load_source(config: Mapping[str, Any], device: torch.device,
     args.resolution = target_resolution
     model.backbone[0].encoder.shape = (target_resolution, target_resolution)
     return model.to(device).eval(), backbone, args, incompatible
+
+
+def _load_teacher(config: Mapping[str, Any], device: torch.device, resolution: int):
+    settings = config.get("teacher", {})
+    checkpoint = settings.get("checkpoint", "same_as_model_checkpoint")
+    if checkpoint == "same_as_model_checkpoint":
+        teacher, backbone, args, _ = _load_source(config, device, resolution=resolution)
+        path = Path(config["model_checkpoint"]).resolve()
+        stage = "source"
+    else:
+        path = Path(checkpoint).resolve()
+        raw = torch.load(path, map_location="cpu", weights_only=False)
+        stage = compressed_encoder_stage(raw)
+        source = raw if isinstance(raw, Mapping) else {}
+        family = settings.get("family") or source.get("source_model_family")
+        source_cfg = source.get("source_model_config")
+        if family is None and isinstance(source_cfg, Mapping):
+            if (source_cfg.get("resolution"), source_cfg.get("dec_layers")) == (384, 2):
+                family = "rfdetr_nano"
+            elif (source_cfg.get("resolution"), source_cfg.get("dec_layers")) == (576, 4):
+                family = "rfdetr_medium"
+        family = family or _model_family(config)
+        del raw, source, source_cfg
+        if family not in SUPPORTED_MODEL_FAMILIES:
+            raise ValueError(f"Unsupported teacher model family: {family!r}")
+        if stage is not None:
+            config_cls = RFDETRNanoConfig if family == "rfdetr_nano" else RFDETRMediumConfig
+            # A checkpoint path prevents build_model from downloading DINOv2 initialization weights.
+            args = populate_args(**config_cls(pretrain_weights=str(path), device=device.type).model_dump())
+            teacher = build_model(args)
+            teacher, _ = load_compressed_encoder_checkpoint(str(path), teacher, device)
+            backbone = teacher.backbone[0].encoder.encoder
+        else:
+            source_config = {"model_checkpoint": str(path),
+                             "model": {"family": family, "resolution": resolution}}
+            teacher, backbone, args, _ = _load_source(source_config, device, resolution=resolution)
+            stage = "source"
+    args.resolution = validate_supported_resolution(resolution, divisor=args.patch_size * args.num_windows)
+    teacher.backbone[0].encoder.shape = (args.resolution, args.resolution)
+    teacher.eval().requires_grad_(False)
+    return teacher, backbone, int(args.num_queries), str(path), stage
+
+
+def _decoder_hs_capture(detector: torch.nn.Module, *, detach: bool = False):
+    captured: dict[str, torch.Tensor] = {}
+
+    def capture(_module, inputs):
+        hs_last = inputs[0][-1]
+        captured["hs_last"] = hs_last.detach() if detach else hs_last
+
+    return captured, detector.class_embed.register_forward_pre_hook(capture)
 
 
 def _coco_dataset(root: Path, split: str, resolution: int) -> CocoDetection:
@@ -639,6 +812,25 @@ def _train_loader(config: Mapping[str, Any], epochs: int, grad_accum_steps: int 
     if len(loader) < 1 or epochs < 1 or grad_accum_steps < 1:
         raise ValueError("Training data, epochs, or gradient accumulation is empty")
     return loader, data, math.ceil(len(loader) / grad_accum_steps) * epochs
+
+
+def _restore_loader_order(loader: DataLoader, completed_epochs: int,
+                          saved_state: torch.Tensor | None) -> None:
+    generator = loader.generator
+    if saved_state is not None:
+        generator.set_state(saved_state)
+    else:
+        # Legacy checkpoints have no loader RNG state. Replay sampler draws and
+        # the base seed drawn each time DataLoader creates a new iterator.
+        for epoch in range(completed_epochs):
+            if epoch == 0 or not loader.persistent_workers:
+                torch.empty((), dtype=torch.int64).random_(generator=generator)
+            for _ in loader.batch_sampler:
+                pass
+    if loader.persistent_workers:
+        # A resumed loader starts new workers. Seed them without advancing the
+        # sampler's generator. Worker-side augmentation RNG is reinitialized.
+        loader.generator = torch.Generator().set_state(generator.get_state())
 
 
 def _scale_targets_for_resolution(targets: list[dict[str, Any]],
@@ -777,15 +969,46 @@ def _encoder_optimizer(model: torch.nn.Module, args: Any, settings: Mapping[str,
     args.weight_decay = float(settings["weight_decay"])
     args.lr = float(settings["lr_encoder"])
     groups = [group for group in get_param_dict(args, model) if group["params"].requires_grad]
+
+    seen: set[int] = set()
+    for group in groups:
+        params = group["params"]
+        if isinstance(params, torch.Tensor):
+            seen.add(id(params))
+        else:
+            for parameter in params:
+                seen.add(id(parameter))
+
+    def _append_group(params_iter, lr_value: float) -> None:
+        selected = []
+        for parameter in params_iter:
+            parameter.requires_grad_(True)
+            pid = id(parameter)
+            if pid not in seen:
+                seen.add(pid)
+                selected.append(parameter)
+        if selected:
+            groups.append({"params": selected, "lr": float(lr_value)})
+
     if trainable_scope == "encoder_decoder":
         if lr_decoder is None:
             raise ValueError("recovery.lr_decoder is required when trainable_scope=encoder_decoder")
-        transformer_params = list(model.transformer.parameters())
-        for parameter in transformer_params:
-            parameter.requires_grad_(True)
-        groups.append({"params": transformer_params, "lr": float(lr_decoder)})
+        _append_group(model.transformer.parameters(), float(lr_decoder))
+    elif trainable_scope == "full":
+        if lr_decoder is None:
+            raise ValueError("recovery.lr_decoder is required when trainable_scope=full")
+        projector_lr = float(settings.get("lr_projector") or lr_decoder)
+        heads_lr = float(settings.get("lr_heads") or lr_decoder)
+        _append_group(model.backbone[0].projector.parameters(), projector_lr)
+        _append_group(model.transformer.parameters(), float(lr_decoder))
+        _append_group(model.parameters(), heads_lr)
+        trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+        total = sum(p.numel() for p in model.parameters())
+        if trainable != total:
+            raise RuntimeError(f"trainable_scope='full' left frozen parameters: {trainable}/{total}")
     elif trainable_scope != "encoder_only":
-        raise ValueError("trainable_scope must be 'encoder_only' or 'encoder_decoder'")
+        raise ValueError("trainable_scope must be 'encoder_only', 'encoder_decoder', or 'full'")
+
     if not groups:
         raise ValueError("No trainable Encoder parameters were selected")
     return torch.optim.AdamW(
@@ -1004,14 +1227,32 @@ def _load_lut(config: Mapping[str, Any], device: torch.device) -> tuple[MLPWidth
 
 
 def _load_multi_lut(config: Mapping[str, Any], device: torch.device,
-                    min_width: int, step: int) -> MultiBatchLUT:
+                    min_width: int, step: int,
+                    external_lut: bool = False) -> MultiBatchLUT:
     luts = {}
+    resolution = int(config["model"]["resolution"])
     for batch in _v2_batches(config):
         path = Path(str(config["latency_lut_path"]).format(batch=batch))
         if not path.is_file():
             raise FileNotFoundError(f"MLP width LUT does not exist: {path}")
         lut = MLPWidthLatencyLUT.load(path)
-        if lut.device_name != _device_name(device):
+        if external_lut:
+            ctx = lut.context
+            if ctx.get("resolution") is not None and int(ctx["resolution"]) != resolution:
+                raise ValueError(
+                    f"External MLP LUT resolution={ctx.get('resolution')} differs from model.resolution={resolution}"
+                )
+            shape = ctx.get("input_shape")
+            if shape is not None:
+                spatial_shapes = ((3, resolution, resolution), (resolution, resolution, 3))
+                if (not isinstance(shape, Sequence) or isinstance(shape, (str, bytes)) or len(shape) != 4
+                        or tuple(shape[1:]) not in spatial_shapes):
+                    raise ValueError(
+                        f"External MLP LUT input_shape={shape!r} differs from model.resolution={resolution}"
+                    )
+            elif ctx.get("resolution") is None:
+                raise ValueError("External MLP LUT requires context.resolution or context.input_shape")
+        elif lut.device_name != _device_name(device):
             raise ValueError(f"LUT {path} was profiled on {lut.device_name}, not {_device_name(device)}")
         for block in range(12):
             for width in range(1536, int(min_width) - 1, -int(step)):
@@ -1026,7 +1267,10 @@ def plan_budget(config: Mapping[str, Any]) -> dict[str, Any]:
     device, _seed = _configure_runtime(config)
     budget = config["budget"]
     pruning = config["pruning"]
-    mlut = _load_multi_lut(config, device, int(pruning["min_mlp_width"]), int(pruning["granularity_mlp"]))
+    external_lut = bool(budget.get("external_lut") or pruning.get("external_lut"))
+    mlut = _load_multi_lut(
+        config, device, int(pruning["min_mlp_width"]), int(pruning["granularity_mlp"]),
+        external_lut=external_lut)
     attention = {}
     for batch in mlut.batches:
         path = Path(str(config["attention_plan_lut_path"]).format(batch=batch))
@@ -1156,10 +1400,13 @@ def _training_metadata(config: Mapping[str, Any], backbone: torch.nn.Module, sou
         baseline_mean = float(config["budget"]["baseline_latency_mean_ms"])
         baseline_p50 = float(config["budget"]["baseline_latency_p50_ms"])
         target_ratio = float(config["budget"]["target_latency_ratio"])
+    family = _model_family(config)
+    model_label = "RF-DETR Nano / DINOv2 Small" if family == "rfdetr_nano" else "RF-DETR Medium / DINOv2 Small"
     record = {
         "format_version": 1,
         "stage": "stage1_masked_training",
-        "source_model_name": "RF-DETR Medium / DINOv2 Small",
+        "source_model_family": family,
+        "source_model_name": model_label,
         "source_model_config": _source_config(config, torch.device(config["runtime"]["device"])),
         "source_checkpoint_path": str(source_path.resolve()),
         "dense_plan": plan,
@@ -1264,8 +1511,10 @@ def prune_stage1(config: Mapping[str, Any]) -> None:
     if v2:
         pipeline_plan = read_json(config["pipeline_budget_path"])
         quota = {int(b): float(r) for b, r in pipeline_plan["stage1_quota"]["latency_ratio_b"].items()}
+        external_lut = bool(config.get("budget", {}).get("external_lut") or config.get("pruning", {}).get("external_lut"))
         lut = _load_multi_lut(config, device, int(config["pruning"]["min_mlp_width"]),
-                              int(config["pruning"]["granularity_mlp"]))
+                              int(config["pruning"]["granularity_mlp"]),
+                              external_lut=external_lut)
         lut_path = Path(str(config["latency_lut_path"]))
         primary_batch = max(lut.batches)
         baseline_mean = baseline_p50 = lut.t0[primary_batch]
@@ -1779,6 +2028,7 @@ def densify_stage1(config: Mapping[str, Any], device: torch.device | None = None
     metadata = dict(payload)
     metadata.update({
         "stage": "stage1_dense_unrecovered",
+        "source_model_family": _model_family(config),
         "stage1_dense_ledger": ledger,
         "P1": p1,
         "D_M_actual": int(payload["P0"]) - p1,
@@ -1837,6 +2087,8 @@ def _load_dense_model(config: Mapping[str, Any], checkpoint_path: Path, device: 
         raise ValueError("Dense checkpoint was built from a different source model checkpoint")
     if payload.get("source_model_config") != _source_config(config, device):
         raise ValueError("Dense checkpoint source model config differs from the current RF-DETR Medium config")
+    if payload.get("decoder_layers") is not None:
+        args.dec_layers = int(payload["decoder_layers"])
     return model, model.backbone[0].encoder.encoder, args, payload
 
 
@@ -1931,6 +2183,8 @@ def distill_stage1(config: Mapping[str, Any], files: StageFiles = STAGE1_FILES,
     if int(recovery["batch_size"]) < 1:
         raise ValueError("Stage 1 recovery requires batch_size>=1")
     resume_epoch = int(recovery.get("resume_from_epoch") or 0)
+    if resume_epoch >= int(recovery["epochs"]):
+        raise ValueError("recovery.epochs must exceed recovery.resume_from_epoch")
     if resume_epoch > 0:
         resume_path = output / files.epoch_pattern.format(k=resume_epoch)
         if not resume_path.is_file():
@@ -1954,28 +2208,77 @@ def distill_stage1(config: Mapping[str, Any], files: StageFiles = STAGE1_FILES,
             raise FileNotFoundError(f"Recovery init_checkpoint does not exist: {init_path}")
         student, student_backbone, args, payload = _load_dense_model(
             config, init_path, device, loader=files.loader)
+        payload["target_resolution"] = int(config["model"]["resolution"])
     else:
         student, student_backbone, args, payload = _load_dense_model(
             config, dense_path, device, loader=files.loader)
-    if (payload.get("target_resolution") is not None
+    if ((resume_epoch > 0 or init_checkpoint is None)
+            and payload.get("target_resolution") is not None
             and int(payload["target_resolution"]) != int(config["model"]["resolution"])):
         raise ValueError(
             f"Checkpoint target_resolution={payload['target_resolution']} differs from "
             f"config model.resolution={config['model']['resolution']}"
         )
+    decoder_layers_cfg = config["model"].get("decoder_layers")
+    if decoder_layers_cfg is not None:
+        dec_layers = truncate_decoder_layers(student, int(decoder_layers_cfg))
+        args.dec_layers = dec_layers
+        payload["decoder_layers"] = dec_layers
     student_resolution = int(config["model"]["resolution"])
-    teacher_resolution = validate_supported_resolution(
-        config["teacher"].get("resolution") or student_resolution
-    )
-    if teacher_resolution < student_resolution:
-        raise ValueError(
-            f"teacher.resolution={teacher_resolution} must be >= model.resolution={student_resolution}"
+    output_kd = recovery.get("output_kd") or {}
+    kd_enabled = output_kd.get("enabled") is True
+    kd_mode = output_kd.get("mode", "legacy_pseudo")
+    positive_kd = kd_enabled and kd_mode == "gt_anchored_pos_soft"
+    kd_weight = float(output_kd.get("weight", 1.0 if positive_kd else 0.0))
+    kd_threshold = float(output_kd.get("score_threshold", 0.3))
+    kd_max_pseudo = int(output_kd.get("max_pseudo", 100))
+    kd_min_box_area = float(output_kd.get("min_box_area", 0.0))
+    teacher_config = config.get("teacher", {})
+    lambda_feature = float(recovery["lambda_feature_recovery"])
+    teacher = teacher_backbone = None
+    teacher_resolution = student_resolution
+    teacher_path, teacher_stage = None, "none"
+    if _needs_recovery_teacher(recovery):
+        teacher_resolution = validate_supported_resolution(
+            teacher_config.get("resolution") or student_resolution)
+        if teacher_resolution < student_resolution:
+            raise ValueError("teacher.resolution must be >= model.resolution")
+        teacher, teacher_backbone, num_queries, teacher_path, teacher_stage = _load_teacher(
+            config, device, teacher_resolution)
+        if teacher.class_embed.out_features != student.class_embed.out_features:
+            raise ValueError("Teacher and student class heads have different output dimensions")
+        if teacher.transformer.d_model != student.transformer.d_model:
+            raise ValueError("Teacher and student Decoder hidden dimensions differ")
+    else:
+        print("[recovery] pure-GT mode: teacher skipped", flush=True)
+    if resume_epoch > 0 and "teacher_stage" in payload:
+        if (payload["teacher_stage"] != teacher_stage
+                or payload.get("teacher_checkpoint_resolved") != teacher_path
+                or payload.get("teacher_resolution", teacher_resolution) != teacher_resolution):
+            raise ValueError("Recovery teacher differs from the resumed checkpoint")
+    ema_cfg = recovery.get("ema") or {}
+    ema = (
+        ModelEma(
+            student,
+            decay=float(ema_cfg.get("decay", 0.999)),
+            tau=float(ema_cfg.get("tau", 1000.0)),
+            device=device,
         )
-    teacher, teacher_backbone, _teacher_args, _teacher_info = _load_source(
-        config, device, resolution=teacher_resolution)
-    for parameter in teacher.parameters():
-        parameter.requires_grad_(False)
-    teacher.eval()
+        if ema_cfg.get("enabled") is True
+        else None
+    )
+    if resume_epoch > 0 and ema is not None:
+        # The primary state is EMA for evaluation/export. The optimizer tracks raw weights.
+        raw_state = payload.pop("recovery_raw_state_dict", None)
+        if raw_state is None:
+            raise ValueError("This EMA checkpoint lacks raw training weights. Start a new recovery "
+                             "with recovery.init_checkpoint to use its EMA weights as initialization.")
+        student.load_state_dict(raw_state, strict=True)
+        ema.updates = int(payload["ema_updates"])
+        del raw_state
+    else:
+        for key in ("recovery_raw_state_dict", "ema_enabled", "ema_decay", "ema_tau", "ema_updates"):
+            payload.pop(key, None)
     optimizer = _encoder_optimizer(
         student, args, recovery,
         trainable_scope=str(recovery.get("trainable_scope", "encoder_only")),
@@ -1987,6 +2290,7 @@ def distill_stage1(config: Mapping[str, Any], files: StageFiles = STAGE1_FILES,
     loader, _train_data, updates_per_epoch = _train_loader(
         config, epochs, accumulation, batch_size=int(recovery["batch_size"]),
         resolution=teacher_resolution)
+    loader_order_generator = loader.generator
     cosine = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=max(1, updates_per_epoch), eta_min=0.0)
     warmup_steps = (int(recovery.get("warmup_steps", 0))
@@ -2000,10 +2304,6 @@ def distill_stage1(config: Mapping[str, Any], files: StageFiles = STAGE1_FILES,
             milestones=[warmup_steps])
     else:
         scheduler = cosine
-    capture, hook = _feature_capture(student_backbone)
-    feature_epsilon = float(config["teacher"].get("feature_eps", 1e-6))
-    fg_weight = float(config["teacher"].get("fg_weight", 0.0))
-    lambda_feature = float(recovery["lambda_feature_recovery"])
     optimizer_steps = 0
     if resume_epoch > 0:
         optimizer.load_state_dict(payload["optimizer_state"])
@@ -2053,11 +2353,7 @@ def distill_stage1(config: Mapping[str, Any], files: StageFiles = STAGE1_FILES,
             random.setstate(rng["random"])
         if rng.get("numpy") is not None:
             np.random.set_state(tuple(rng["numpy"]))
-        # Advance the loader's RandomSampler generator past the epochs already
-        # consumed so the resumed run sees the continuing batch order.
-        for _completed in range(resume_epoch):
-            for _indices in loader.batch_sampler:
-                pass
+        _restore_loader_order(loader, resume_epoch, rng.get("loader_order"))
     if str(recovery.get("student_mode", "eval")) == "train":
         # train() activates group_detr aux queries (detector group count, higher
         # memory), dropout and DropPath (drop_path defaults to 0.0 here) on the
@@ -2067,16 +2363,24 @@ def distill_stage1(config: Mapping[str, Any], files: StageFiles = STAGE1_FILES,
     else:
         criterion.eval()
         student.eval()
-    output_kd = recovery.get("output_kd") or {}
-    kd_enabled = bool(output_kd.get("enabled", False))
-    kd_weight = float(output_kd.get("weight", 0.0))
-    kd_threshold = float(output_kd.get("score_threshold", 0.3))
-    kd_max_pseudo = int(output_kd.get("max_pseudo", 100))
-    num_queries = int(_teacher_args.num_queries)
-    teacher_capture, teacher_hook = (_feature_capture(teacher_backbone)
-                                     if kd_enabled else (None, None))
+    # Preserve feature diagnostics in legacy output-only runs.
+    use_features = teacher is not None and (lambda_feature > 0.0 or not positive_kd)
+    if use_features:
+        feature_epsilon = float(teacher_config.get("feature_eps", 1e-6))
+        fg_weight = float(teacher_config.get("fg_weight") or 0.0)
     progress = TrainingProgress(files.recovered_stage.replace("_dense_recovered", "") + "/recovery")
-    try:
+    with ExitStack() as hooks:
+        if use_features:
+            capture, hook = _feature_capture(student_backbone)
+            hooks.callback(hook.remove)
+            if kd_enabled:
+                teacher_capture, teacher_hook = _feature_capture(teacher_backbone)
+                hooks.callback(teacher_hook.remove)
+        if positive_kd:
+            student_hs_capture, student_hs_hook = _decoder_hs_capture(student)
+            hooks.callback(student_hs_hook.remove)
+            teacher_hs_capture, teacher_hs_hook = _decoder_hs_capture(teacher, detach=True)
+            hooks.callback(teacher_hs_hook.remove)
         with (output / files.recovery_losses).open(
                 "a" if resume_epoch > 0 else "w", encoding="utf-8") as loss_stream:
             if resume_epoch > 0:
@@ -2108,25 +2412,52 @@ def distill_stage1(config: Mapping[str, Any], files: StageFiles = STAGE1_FILES,
                     teacher_outputs = None
                     with torch.no_grad():
                         if kd_enabled:
-                            teacher_capture.pop("features", None)
                             teacher_outputs = teacher(teacher_image)
-                            teacher_features = teacher_capture.get("features")
-                        else:
+                            if use_features:
+                                teacher_features = teacher_capture.pop("features")
+                        elif use_features:
                             teacher_features = _features(teacher_backbone(teacher_image))
-                    if teacher_features is None:
-                        raise RuntimeError("Teacher Encoder forward hook did not capture four outputs")
-                    capture.pop("features", None)
                     outputs = student(student_image, student_targets)
                     detection = _detector_loss(criterion, outputs, student_targets)
-                    student_features = capture.get("features")
-                    if student_features is None:
-                        raise RuntimeError("Student Encoder forward hook did not capture four outputs")
-                    feature, feature_plain = _feature_loss(
-                        student_features, teacher_features, feature_epsilon,
-                        target=student_targets, fg_weight=fg_weight)
-                    loss = detection + lambda_feature * feature
+                    feature = feature_plain = detection.new_zeros(())
+                    loss = detection
+                    if use_features:
+                        feature, feature_plain = _feature_loss(
+                            capture.pop("features"), teacher_features, feature_epsilon,
+                            target=student_targets, fg_weight=fg_weight)
+                        loss = detection + lambda_feature * feature
+                        del teacher_features
                     pseudo = None
-                    if kd_enabled:
+                    kd_metrics = {}
+                    if positive_kd:
+                        teacher_main = {
+                            key: teacher_outputs[key][:, :num_queries]
+                            for key in ("pred_logits", "pred_boxes")
+                        }
+                        kd_cls, kd_hs, gt_total, gt_hit, pos_pairs = gt_anchored_positive_soft_kd(
+                            criterion, outputs, teacher_main, student_targets,
+                            student_hs_capture.pop("hs_last"),
+                            teacher_hs_capture.pop("hs_last")[:, :num_queries],
+                            temperature=float(output_kd.get("temperature", 2.0)),
+                            iou_threshold=float(output_kd.get("iou_threshold", 0.5)),
+                            score_threshold=kd_threshold,
+                            only_when_teacher_better=output_kd.get("only_when_teacher_better", False),
+                        )
+                        kd_total = (float(output_kd.get("cls_weight", 1.0)) * kd_cls
+                                    + float(output_kd.get("hs_weight", 0.5)) * kd_hs)
+                        loss = loss + kd_weight * kd_total
+                        kd_metrics = {
+                            "kd_mode": kd_mode,
+                            "kd_cls_loss": kd_cls.detach().item(),
+                            "kd_hs_loss": kd_hs.detach().item(),
+                            "kd_total_loss": kd_total.detach().item(),
+                            "kd_gt_total": gt_total,
+                            "kd_gt_hit": gt_hit,
+                            "kd_gt_hit_rate": gt_hit / gt_total if gt_total else 0.0,
+                            "kd_pos_pairs": pos_pairs,
+                        }
+                        del kd_cls, kd_hs, kd_total, teacher_main
+                    elif kd_enabled:
                         # Pseudo labels: the first num_queries inference queries;
                         # keep the top-scoring (<=max_pseudo) queries above the
                         # threshold and supervise the student with the same
@@ -2139,6 +2470,11 @@ def distill_stage1(config: Mapping[str, Any], files: StageFiles = STAGE1_FILES,
                             top_scores, top_idx = scores[batch_row].topk(
                                 min(kd_max_pseudo, scores.shape[1]))
                             keep_mask = top_scores > kd_threshold
+                            if kd_min_box_area > 0.0:
+                                top_boxes = boxes_all[batch_row][top_idx]
+                                keep_mask = keep_mask & (
+                                    (top_boxes[..., 2] * top_boxes[..., 3]) >= kd_min_box_area
+                                )
                             pseudo_targets.append({
                                 "labels": labels[batch_row][top_idx][keep_mask].to(dtype=torch.long),
                                 "boxes": boxes_all[batch_row][top_idx][keep_mask],
@@ -2161,6 +2497,11 @@ def distill_stage1(config: Mapping[str, Any], files: StageFiles = STAGE1_FILES,
                     }
                     if pseudo is not None:
                         loss_row["pseudo_loss"] = float(pseudo.detach().cpu())
+                    if kd_metrics:
+                        total = loss_row["total_loss"]
+                        kd_metrics["kd_weighted_share"] = kd_weight * kd_metrics["kd_total_loss"] / total if total else 0.0
+                        kd_metrics["feat_weighted_share"] = lambda_feature * loss_row["feature_loss"] / total if total else 0.0
+                        loss_row.update(kd_metrics)
                     write_record(loss_stream, loss_row)
                     epoch_batches += 1
                     for k_loss in ("total_loss", "detection_loss", "feature_loss"):
@@ -2173,6 +2514,8 @@ def distill_stage1(config: Mapping[str, Any], files: StageFiles = STAGE1_FILES,
                         optimizer.step()
                         optimizer.zero_grad(set_to_none=True)
                         scheduler.step()
+                        if ema is not None:
+                            ema.update(student)
                         optimizer_steps += 1
                         pending = 0
                         wb = get_active_wandb_logger()
@@ -2188,6 +2531,7 @@ def distill_stage1(config: Mapping[str, Any], files: StageFiles = STAGE1_FILES,
                             }
                             if "pseudo_loss" in loss_row:
                                 step_metrics["recovery/pseudo_loss"] = loss_row["pseudo_loss"]
+                            step_metrics.update({f"recovery/{key}": value for key, value in kd_metrics.items()})
                             wb.log(step_metrics)
                     progress_losses = {
                         "loss": loss_row["total_loss"],
@@ -2210,10 +2554,15 @@ def distill_stage1(config: Mapping[str, Any], files: StageFiles = STAGE1_FILES,
                     optimizer.step()
                     optimizer.zero_grad(set_to_none=True)
                     scheduler.step()
+                    if ema is not None:
+                        ema.update(student)
                     optimizer_steps += 1
                 progress.finish_epoch(detail=f"optimizer_step={optimizer_steps}")
                 epoch_payload = dict(payload)
                 epoch_payload.update({"stage": files.recovered_stage, "recovery_state": "recovered",
+                                      "teacher_checkpoint_resolved": teacher_path,
+                                      "teacher_stage": teacher_stage,
+                                      "teacher_resolution": teacher_resolution,
                                       "recovery_epochs_completed": epoch + 1,
                                       "recovery_config": recovery,
                                       "recovery_optimizer_steps": optimizer_steps,
@@ -2227,9 +2576,24 @@ def distill_stage1(config: Mapping[str, Any], files: StageFiles = STAGE1_FILES,
                                                    else None),
                                           "random": random.getstate(),
                                           "numpy": np.random.get_state(),
+                                          "loader_order": loader_order_generator.get_state(),
                                       }})
+                if ema is not None:
+                    epoch_payload.update({
+                        "ema_enabled": True,
+                        "ema_decay": float(ema.decay),
+                        "ema_tau": float(ema.tau),
+                        "ema_updates": int(ema.updates),
+                        "recovery_raw_state_dict": {
+                            name: value.detach().cpu() for name, value in student.state_dict().items()
+                        },
+                    })
                 epoch_path = output / files.epoch_pattern.format(k=epoch + 1)
-                save_stage1_checkpoint(str(epoch_path), student, epoch_payload)
+                save_stage1_checkpoint(
+                    str(epoch_path),
+                    ema.module if ema is not None else student,
+                    epoch_payload,
+                )
                 report(output, "stage1_recovery", epoch=epoch + 1, epochs=epochs,
                        optimizer_steps=optimizer_steps, checkpoint=str(epoch_path))
                 wb = get_active_wandb_logger()
@@ -2242,12 +2606,18 @@ def distill_stage1(config: Mapping[str, Any], files: StageFiles = STAGE1_FILES,
                         "recovery_epoch/mean_feature_loss": epoch_loss_sums["feature_loss"] / epoch_batches,
                         "recovery_epoch/lr": float(optimizer.param_groups[0]["lr"]),
                     })
-    finally:
-        hook.remove()
-        if teacher_hook is not None:
-            teacher_hook.remove()
     final_path = output / files.recovered
-    save_stage1_checkpoint(str(final_path), student, epoch_payload)
+    save_stage1_checkpoint(
+        str(final_path),
+        ema.module if ema is not None else student,
+        epoch_payload,
+    )
+    if ema is not None:
+        raw_path = output / f"{Path(files.recovered).stem}_raw.pth"
+        raw_payload = {key: value for key, value in epoch_payload.items()
+                       if key not in {"recovery_raw_state_dict", "ema_decay", "ema_tau", "ema_updates"}}
+        raw_payload["ema_enabled"] = False
+        save_stage1_checkpoint(str(raw_path), student, raw_payload)
     report(output, "completed_no_ap_evaluated", checkpoint=str(final_path),
            note="run evaluate-after or evaluate-epochs for val2017 AP")
     return final_path

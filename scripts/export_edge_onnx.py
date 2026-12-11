@@ -36,6 +36,7 @@ from rfdetr.deploy.edge_export import (
     sha256_file,
     write_json,
 )
+from rfdetr.models.backbone.encoder_pruning import truncate_decoder_layers
 
 FIXED_SEED = 20261028
 MATCH_GATE = 0.99
@@ -123,9 +124,11 @@ def consistency_report(ref_boxes, ref_logits, ort_boxes, ort_logits) -> dict:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kind", required=True, choices=["source", "nano", "stage1", "stage2"])
+    parser.add_argument("--family", default="medium", choices=["medium", "nano"],
+                        help="model family for source/stage1/stage2 export (default: medium)")
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--base-checkpoint", type=Path, default=None,
-                        help="Medium base weights; required for stage1/stage2")
+                        help="Base model weights; optional for stage1/stage2")
     parser.add_argument("--resolution", type=int, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--coco-root", type=Path, default=None,
@@ -150,6 +153,8 @@ def main() -> None:
                         help="fold DINOv2 LayerScale into preceding Linear layers before export")
     parser.add_argument("--eager-attention", action="store_true",
                         help="replace DINOv2 SDPA with explicit eager attention for ORT ViT fusion")
+    parser.add_argument("--decoder-layers", type=int, default=None,
+                        help="truncate detector decoder to its first D layers before export")
     args = parser.parse_args()
 
     device = torch.device("cpu")
@@ -160,7 +165,9 @@ def main() -> None:
     t0 = time.time()
     print(f"[export] building kind={args.kind} res={args.resolution}", flush=True)
     model, margs, payload = build_edge_model(
-        args.kind, args.checkpoint, device, args.base_checkpoint)
+        args.kind, args.checkpoint, device, args.base_checkpoint, family=args.family)
+    if args.decoder_layers is not None:
+        margs.dec_layers = truncate_decoder_layers(model, args.decoder_layers)
 
     if args.split:
         _run_split(args, model, margs, device, t0)
@@ -228,9 +235,14 @@ def main() -> None:
 
     num_queries = int(ref_logits.shape[1])
     num_classes = int(ref_logits.shape[2])
+    onnx_size_bytes = onnx_path.stat().st_size
+    model_family = "nano" if (args.kind == "nano" or args.family == "nano") else "medium"
     meta = {
         "kind": args.kind,
+        "model_family": model_family,
         "resolution": int(args.resolution),
+        "decoder_layers": int(getattr(model.transformer, "dec_layers", 0)),
+        "size_MB": round(onnx_size_bytes / 1e6, 4),
         "num_queries": num_queries,
         "num_classes": num_classes,
         "num_select": int(getattr(margs, "num_select", num_queries)),
@@ -257,7 +269,7 @@ def main() -> None:
         "fold_layerscale": bool(args.fold_layerscale),
         "eager_attention": bool(args.eager_attention),
         "simplify": bool(args.simplify),
-        "onnx_file_size": onnx_path.stat().st_size,
+        "onnx_file_size": onnx_size_bytes,
         "export_seconds": round(time.time() - t0, 2),
     }
     if ls_fold_info is not None:

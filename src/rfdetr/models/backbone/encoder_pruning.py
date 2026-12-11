@@ -275,7 +275,7 @@ def load_stage1_checkpoint(
     device: torch.device | str,
     require_recovery_epochs: int | None = None,
 ) -> tuple[nn.Module, dict[str, object]]:
-    """Rebuild Stage 1 MLP shapes before strict full-detector state loading."""
+    """Rebuild Stage 1 MLP shapes and recorded decoder depth before strict loading."""
     payload = torch.load(path, map_location="cpu", weights_only=False)
     if require_recovery_epochs is not None:
         completed = payload.get("recovery_epochs_completed") if isinstance(payload, dict) else None
@@ -332,6 +332,9 @@ def load_stage1_checkpoint(
                             for layer in dense_backbone.encoder.layer]
     if expected_head_indices is not None and list(expected_head_indices) != current_head_indices:
         raise ValueError("Stage 1 checkpoint changed original head indices")
+    decoder_layers = payload.get("decoder_layers")
+    if decoder_layers is not None:
+        truncate_decoder_layers(model, decoder_layers)
     model.load_state_dict(_align_position_embeddings(state, backbone), strict=True)
     model.to(device).eval()
     return model, payload
@@ -531,6 +534,26 @@ def validate_stage2_dense_structure(
             "head_counts": head_counts, "qk_widths": qk_widths, "v_widths": v_widths}
 
 
+def truncate_decoder_layers(model: nn.Module, decoder_layers: int) -> int:
+    """Truncate the detector decoder in-place to its first ``decoder_layers`` layers."""
+    if isinstance(decoder_layers, bool):
+        raise ValueError("decoder_layers must be a positive integer")
+    target = int(decoder_layers)
+    transformer = getattr(model, "transformer", None)
+    decoder = getattr(transformer, "decoder", None) if transformer is not None else None
+    layers = getattr(decoder, "layers", None) if decoder is not None else None
+    if layers is None:
+        raise ValueError("Model does not expose transformer.decoder.layers")
+    current = len(layers)
+    if target < 1 or target > current:
+        raise ValueError(f"decoder_layers must be in [1, {current}], got {target}")
+    if target < current:
+        decoder.layers = nn.ModuleList(list(layers)[:target])
+        decoder.num_layers = target
+        transformer.dec_layers = target
+    return target
+
+
 def load_stage2_checkpoint(
     path: str,
     model: nn.Module,
@@ -574,6 +597,8 @@ def load_stage2_checkpoint(
             saved = saved_folds.get(str(block), saved_folds.get(block))
             if saved is None or abs(float(saved) - factor) > 1e-6:
                 raise ValueError(f"Stage 2 checkpoint fold factor differs at block {block}")
+    if payload.get("decoder_layers") is not None:
+        truncate_decoder_layers(model, int(payload["decoder_layers"]))
     model.load_state_dict(_align_position_embeddings(state, backbone), strict=True)
     model.to(device).eval()
     return model, payload

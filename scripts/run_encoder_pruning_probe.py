@@ -22,7 +22,7 @@ from pathlib import Path
 
 import torch
 
-from rfdetr.config import RFDETRMediumConfig
+from rfdetr.config import RFDETRMediumConfig, RFDETRNanoConfig
 from rfdetr.datasets.coco import CocoDetection, make_coco_transforms
 from rfdetr.main import populate_args
 from rfdetr.models import build_criterion_and_postprocessors, build_model
@@ -57,8 +57,11 @@ def report(output: Path, phase: str, **data: object) -> None:
     print(json.dumps(payload, ensure_ascii=False), flush=True)
 
 
-def load_detector(weights: Path, device: torch.device):
-    config = RFDETRMediumConfig(pretrain_weights=str(weights), device=device.type)
+def load_detector(weights: Path, device: torch.device, *, family: str = "rfdetr_medium"):
+    if family not in {"rfdetr_medium", "rfdetr_nano"}:
+        raise ValueError(f"Unsupported model family: {family!r}")
+    config_cls = RFDETRNanoConfig if family == "rfdetr_nano" else RFDETRMediumConfig
+    config = config_cls(pretrain_weights=str(weights), device=device.type)
     args = populate_args(**config.model_dump())
     model = build_model(args)
     checkpoint = torch.load(weights, map_location="cpu", weights_only=False)

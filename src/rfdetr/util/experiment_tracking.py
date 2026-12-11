@@ -70,6 +70,18 @@ def _scalar_metrics(value: Any, prefix: str = "") -> dict[str, float]:
     return flattened
 
 
+def encoder_report_metrics(report: Mapping[str, Any]) -> dict[str, float]:
+    """Extract measured AP and latency, plus structural counts, from a pipeline report."""
+    metrics = _scalar_metrics(report["structure"], "structure")
+    metrics.update(_scalar_metrics(report.get("latency_summary"), "latency"))
+    for stage, record in report["ap"].items():
+        if record is None:
+            continue
+        metrics.update(_scalar_metrics(record.get("metrics", record), f"ap.{stage}"))
+        metrics.update(_scalar_metrics(record.get("ap_drop_pp"), f"ap.{stage}.ap_drop_pp"))
+    return metrics
+
+
 def _disable(state: _ActiveRun, operation: str, error: Exception) -> None:
     state.enabled = False
     if not state.warned:
@@ -118,6 +130,16 @@ def log_event(phase: str, payload: Mapping[str, object]) -> None:
 
     metrics = _scalar_metrics(payload, f"event.{phase}")
     log_metrics(metrics)
+
+
+def log_artifact(path: Path) -> None:
+    """Attach a report when a training run is being tracked."""
+    state = _ACTIVE_RUN.get()
+    if state is not None and state.enabled:
+        try:
+            state.client.log_artifact(str(path))
+        except Exception as error:
+            _disable(state, "artifact logging", error)
 
 
 @contextmanager
@@ -244,4 +266,121 @@ def tracked_entrypoint(
     return decorate
 
 
-__all__ = ["log_event", "log_metrics", "tracked_entrypoint", "tracking_run"]
+EDGE_PARAM_KEYS: tuple[str, ...] = (
+    "model",
+    "model_family",
+    "resolution",
+    "precision",
+    "datasets",
+    "device",
+    "decoder_layers",
+)
+
+EDGE_METRIC_KEYS: tuple[str, ...] = (
+    "mAP",
+    "AP50",
+    "AP75",
+    "APs",
+    "APm",
+    "APl",
+    "fwd_p50_ms",
+    "core3_ms",
+    "core2_ms",
+    "FPS_3-1",
+    "FPS_2-2",
+    "rss_MB",
+    "size_MB",
+    "total_params_M",
+    "enc_params_M",
+)
+
+EDGE_TAG_KEYS: tuple[str, ...] = (
+    "bench_batch",
+    "run_date",
+    "source",
+    "import_mode",
+    "import_id",
+    "source_path",
+)
+
+_AP_SCALE_KEYS = frozenset({"mAP", "AP50", "AP75", "APs", "APm", "APl", "AR100"})
+
+
+def normalize_edge_metrics(raw: Mapping[str, Any]) -> dict[str, float]:
+    """Keep only canonical edge metric keys and enforce 0-100 scale on AP/AR."""
+    allowed = set(EDGE_METRIC_KEYS) | {"AR100"}
+    out: dict[str, float] = {}
+    for key, val in raw.items():
+        if key not in allowed or val is None or isinstance(val, bool) or not isinstance(val, (int, float)):
+            continue
+        num = float(val)
+        if not math.isfinite(num):
+            continue
+        if key in _AP_SCALE_KEYS:
+            if 0.0 < num <= 1.0:
+                num *= 100.0
+            if not (0.0 <= num <= 100.0):
+                raise ValueError(f"AP metric {key}={num} out of [0, 100] range")
+        out[key] = round(num, 4)
+    return out
+
+
+def validate_edge_record(
+    params: Mapping[str, str],
+    metrics: Mapping[str, float],
+    tags: Mapping[str, str],
+) -> tuple[dict[str, str], dict[str, float], dict[str, str]]:
+    """Validate and normalize an edge device record against the canonical schema."""
+    missing_p = [k for k in EDGE_PARAM_KEYS if not str(params.get(k, "")).strip()]
+    extra_p = [k for k in params if k not in EDGE_PARAM_KEYS]
+    if missing_p or extra_p:
+        raise ValueError(f"Edge params schema mismatch: missing={missing_p}, extra={extra_p}")
+
+    missing_t = [k for k in EDGE_TAG_KEYS if not str(tags.get(k, "")).strip()]
+    extra_t = [k for k in tags if k not in EDGE_TAG_KEYS]
+    if missing_t or extra_t:
+        raise ValueError(f"Edge tags schema mismatch: missing={missing_t}, extra={extra_t}")
+
+    clean_params = {k: str(params[k]) for k in EDGE_PARAM_KEYS}
+    clean_tags = {k: str(tags[k]) for k in EDGE_TAG_KEYS}
+    clean_metrics = normalize_edge_metrics(metrics)
+    return clean_params, clean_metrics, clean_tags
+
+
+def log_edge_record(
+    run_name: str,
+    *,
+    params: Mapping[str, str],
+    metrics: Mapping[str, float],
+    tags: Mapping[str, str],
+    artifacts: list[Path] | tuple[Path, ...] = (),
+    experiment_name: str = "PMDETR - Pi 5 部署",
+    tracking_uri: str | None = None,
+) -> str | None:
+    """Log one validated edge record via the official MLflow Python SDK."""
+    clean_params, clean_metrics, clean_tags = validate_edge_record(params, metrics, tags)
+    uri = tracking_uri or os.getenv("MLFLOW_TRACKING_URI")
+    if not uri:
+        return None
+
+    import mlflow
+
+    mlflow.set_tracking_uri(uri)
+    mlflow.set_experiment(experiment_name)
+    with mlflow.start_run(run_name=run_name, tags=clean_tags) as run:
+        mlflow.log_params(clean_params)
+        if clean_metrics:
+            mlflow.log_metrics(clean_metrics)
+        for art in artifacts:
+            art_path = Path(art)
+            if art_path.is_file():
+                mlflow.log_artifact(str(art_path))
+        return run.info.run_id
+
+
+__all__ = [
+    "EDGE_METRIC_KEYS", "EDGE_PARAM_KEYS", "EDGE_TAG_KEYS",
+    "encoder_report_metrics", "log_artifact", "log_edge_record", "log_event",
+    "log_metrics", "normalize_edge_metrics", "tracked_entrypoint",
+    "tracking_run", "validate_edge_record",
+]

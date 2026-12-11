@@ -1107,7 +1107,98 @@ def _scorecard_outputs(results, models_by_name):
     return "\n".join(md_lines), csv_text
 
 
+def _build_edge_record(r, model_info=None):
+    """Build canonical edge record (params + paper-standard metrics, 0-100 AP)."""
+    import re
+    info = model_info or {}
+    name = str(r.get("name", ""))
+    lower = name.lower()
+    res_m = re.search(r"(?:^|[_@])(320|352|384|416|448|576)(?:$|[_@])", lower)
+    resolution = str(info.get("resolution") or info.get("res") or (res_m.group(1) if res_m else "unknown"))
+    family = str(info.get("model_family") or ("nano" if "nano" in lower else "medium"))
+    dec_m = re.search(r"(?:^|_)d([234])(?:$|_)", lower)
+    decoder_layers = str(
+        info.get("decoder_layers")
+        or (dec_m.group(1) if dec_m else ("2" if family == "nano" else "4"))
+    )
+    precision = str(r.get("precision") or info.get("precision") or "fp32").lower()
+    if "int8_dyn" in lower or "int8_dynamic" in lower:
+        precision = "int8_dynamic"
+    elif "int8_mixed_v3" in lower:
+        precision = "int8_mixed_v3"
+    elif "int8_full" in lower:
+        precision = "int8_full"
+
+    ap_obj = r.get("ap") or info.get("ap") or {}
+    ap_imgs = ap_obj.get("images") if isinstance(ap_obj, dict) else None
+    if isinstance(ap_obj, dict) and ap_obj.get("datasets"):
+        datasets = str(ap_obj["datasets"])
+    elif ap_imgs:
+        datasets = "coco_val2017" if int(ap_imgs) >= 4900 else f"coco_val{int(ap_imgs)}"
+    else:
+        datasets = "bench_only"
+
+    metrics = {}
+    if isinstance(ap_obj, dict):
+        src_ap = ap_obj.get("edge_metrics") if isinstance(ap_obj.get("edge_metrics"), dict) else ap_obj
+        for src_k, dst_k in (
+            ("mAP", "mAP"), ("AP", "mAP"), ("AP50", "AP50"), ("AP75", "AP75"),
+            ("APs", "APs"), ("APm", "APm"), ("APl", "APl"),
+        ):
+            if dst_k not in metrics and src_ap.get(src_k) is not None:
+                metrics[dst_k] = round(_scale_ap(src_ap[src_k]), 4)
+
+    if isinstance(r.get("forward"), dict) and r["forward"].get("p50_ms") is not None:
+        metrics["fwd_p50_ms"] = round(float(r["forward"]["p50_ms"]), 4)
+
+    pipes = r.get("e2e_pipelines") or {}
+    for pipe_key, lat_key, fps_key in (
+        ("pinned31", "core3_ms", "FPS_3-1"),
+        ("plan31", "core3_ms", "FPS_3-1"),
+        ("pinned22", "core2_ms", "FPS_2-2"),
+        ("plan22", "core2_ms", "FPS_2-2"),
+    ):
+        entries = pipes.get(pipe_key) or []
+        p50s = [
+            float(e["forward_plus_post"]["p50_ms"])
+            for e in entries
+            if isinstance(e.get("forward_plus_post"), dict) and e["forward_plus_post"].get("p50_ms") is not None
+        ]
+        fpss = [float(e["throughput_fps"]) for e in entries if e.get("throughput_fps") is not None]
+        if p50s:
+            metrics[lat_key] = round(statistics.median(p50s), 4)
+        if fpss:
+            metrics[fps_key] = round(statistics.median(fpss), 4)
+
+    total_params = r.get("total_params") if r.get("total_params") is not None else info.get("total_params")
+    enc_params = r.get("encoder_params") if r.get("encoder_params") is not None else info.get("encoder_params")
+    if total_params is not None:
+        metrics["total_params_M"] = round(float(total_params) / 1e6, 4)
+    if enc_params is not None:
+        metrics["enc_params_M"] = round(float(enc_params) / 1e6, 4)
+    if r.get("model_size_bytes"):
+        metrics["size_MB"] = round(float(r["model_size_bytes"]) / 1e6, 4)
+    if r.get("peak_rss_kb"):
+        metrics["rss_MB"] = round(float(r["peak_rss_kb"]) / 1024.0, 4)
+
+    return {
+        "params": {
+            "model": str(info.get("model") or name),
+            "model_family": family,
+            "resolution": resolution,
+            "precision": precision,
+            "datasets": datasets,
+            "device": "rpi5",
+            "decoder_layers": decoder_layers,
+        },
+        "metrics": metrics,
+    }
+
+
 def _finish(results, out_dir, models_by_name=None):
+    for r in results:
+        if isinstance(r, dict) and "name" in r:
+            r["edge_record"] = _build_edge_record(r, (models_by_name or {}).get(r["name"]))
     (out_dir / "bench_summary.json").write_text(json.dumps(results, indent=2))
     (out_dir / "bench_summary.md").write_text(_markdown(results))
     sc_md, sc_csv = _scorecard_outputs(results, models_by_name)

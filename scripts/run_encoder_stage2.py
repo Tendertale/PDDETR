@@ -57,6 +57,7 @@ from rfdetr.util.wandb_logger import (
     validate_wandb_config,
 )
 from run_encoder_stage1 import (
+    SUPPORTED_MODEL_FAMILIES,
     StageFiles,
     _coco_dataset,
     _collate_batch,
@@ -71,10 +72,14 @@ from run_encoder_stage1 import (
     _load_dense_model,
     _load_source,
     _max_output_diffs,
+    _model_family,
     _move_target,
     _require,
     _source_config,
     _sync,
+    _validate_optional_decoder_layers,
+    _validate_recovery_extras,
+    _validate_teacher_config,
     distill_stage1,
     _eval_batch_size,
     evaluate_after,
@@ -123,12 +128,13 @@ def _validate_stage2_config(config: Mapping[str, Any], action: str) -> None:
     if type(config["seed"]) is not int:
         raise ValueError("seed must be an integer")
     model = config["model"]
-    if (model.get("family") != "rfdetr_medium" or model.get("encoder") != "dinov2_small"
+    if (model.get("family") not in SUPPORTED_MODEL_FAMILIES or model.get("encoder") != "dinov2_small"
             or model.get("fixed_heads") is not True or model.get("prune_qk") is not True
             or model.get("prune_v") is not True or model.get("preserve_four_outputs") is not True
             or model.get("preserve_projector") is not True or model.get("preserve_decoder") is not True):
-        raise ValueError("Stage 2 supports fixed-head RF-DETR Medium / DINOv2 Small QK/V pruning")
+        raise ValueError("Stage 2 supports fixed-head RF-DETR Medium / Nano / DINOv2 Small QK/V pruning")
     validate_supported_resolution(model["resolution"])
+    _validate_optional_decoder_layers(model)
     runtime = config["runtime"]
     if runtime["precision"] != "FP32":
         raise ValueError("Stage 2 currently requires precision=FP32")
@@ -155,21 +161,31 @@ def _validate_stage2_config(config: Mapping[str, Any], action: str) -> None:
                 or int(profile["rounds"]) < 2):
             raise ValueError("Pipeline v2 attention LUT widths must descend from 64 in exact steps")
         return
-    if v2 and action == "allocate":
+    if v2 and action in {"allocate", "run-all"}:
         _require(config, ["attention_lut_path", "latency_context.batch_sizes",
                           "allocation.group_channels_per_head", "allocation.min_qk_width",
                           "allocation.min_v_width", "allocation.budget_source",
-                          "allocation.plan_choice", "allocation.x2_latency_report",
-                          "allocation.source_label", "allocation.stage1_label",
-                          "budget.target_latency_ratio"])
+                          "allocation.plan_choice", "budget.target_latency_ratio"])
         allocation = config["allocation"]
-        if (allocation["budget_source"] != "pipeline_rebudget"
+        if allocation["budget_source"] == "pipeline_rebudget":
+            _require(config, ["allocation.x2_latency_report", "allocation.source_label",
+                              "allocation.stage1_label"])
+        elif allocation["budget_source"] == "direct_target":
+            if config["stage1_checkpoint"] != "source":
+                raise ValueError('allocation.budget_source="direct_target" requires stage1_checkpoint="source"')
+            _require(config, ["budget.param_reduction_cap"])
+            if not 0 < float(config["budget"]["param_reduction_cap"]) < 1:
+                raise ValueError("budget.param_reduction_cap must be in (0, 1)")
+            if not 0 < float(config["budget"]["target_latency_ratio"]) <= 1:
+                raise ValueError("budget.target_latency_ratio must be in (0, 1]")
+        if (allocation["budget_source"] not in {"pipeline_rebudget", "direct_target"}
                 or allocation["plan_choice"] != "latency_constrained"
                 or int(allocation["min_qk_width"]) != int(allocation["min_v_width"])
                 or (64 - int(allocation["min_qk_width"])) % int(allocation["group_channels_per_head"])):
-            raise ValueError("Pipeline v2 allocation uses pipeline_rebudget, latency_constrained and one exact min width")
+            raise ValueError("Pipeline v2 allocation uses pipeline_rebudget/direct_target, latency_constrained and one exact min width")
         _validate_allocation_extras(allocation)
-        return
+        if action == "allocate":
+            return
     if action in {"profile-attn-lut", "__attn-lut-worker"}:
         _require(config, ["attention_lut_path", "lut_profile_attention.batch_size",
                           "lut_profile_attention.width_start", "lut_profile_attention.width_end",
@@ -273,26 +289,12 @@ def _validate_stage2_config(config: Mapping[str, Any], action: str) -> None:
     if action in {"distill", "run-all"}:
         _require(config, ["coco_root", "training_data.split", "training_data.shuffle",
                           "training_data.transform", "training_data.num_workers",
-                          "teacher.checkpoint", "teacher.mode", "teacher.no_grad",
-                          "teacher.feature_taps", "teacher.feature_loss", "teacher.feature_eps",
                           "recovery.enabled", "recovery.epochs", "recovery.batch_size",
                           "recovery.grad_accum_steps", "recovery.lr_encoder",
                           "recovery.weight_decay", "recovery.layer_decay",
                           "recovery.component_decay", "recovery.betas", "recovery.eps",
                           "recovery.amsgrad", "recovery.clip_max_norm", "recovery.warmup_epochs",
                           "recovery.lambda_feature_recovery"])
-        if (config["teacher"].get("checkpoint") != "same_as_model_checkpoint"
-                or config["teacher"].get("mode") != "eval"
-                or config["teacher"].get("no_grad") is not True
-                or config["teacher"].get("feature_taps") != "actual_four_encoder_outputs"
-                or config["teacher"].get("feature_loss") != "relative_mse"
-                or not math.isfinite(float(config["teacher"]["feature_eps"]))
-                or float(config["teacher"]["feature_eps"]) <= 0):
-            raise ValueError("Stage 2 uses the frozen source detector as an eval/no_grad teacher")
-        if config["teacher"].get("resolution") is not None:
-            t_res = validate_supported_resolution(config["teacher"]["resolution"])
-            if t_res < int(config["model"]["resolution"]):
-                raise ValueError("teacher.resolution must be >= model.resolution")
         if config["training_data"]["split"] != "train2017":
             raise ValueError("Stage 2 recovery uses the full train2017 data stream")
         if (config["training_data"].get("shuffle") is not True
@@ -311,16 +313,8 @@ def _validate_stage2_config(config: Mapping[str, Any], action: str) -> None:
         if (config["recovery"].get("init_checkpoint") is not None
                 and not str(config["recovery"]["init_checkpoint"]).strip()):
             raise ValueError("recovery.init_checkpoint must be a non-empty checkpoint path when set")
-        scope = config["recovery"].get("trainable_scope", "encoder_only")
-        if (int(config["recovery"]["epochs"]) < 1 or int(config["recovery"]["batch_size"]) < 1
-                or int(config["recovery"]["grad_accum_steps"]) < 1
-                or scope not in {"encoder_only", "encoder_decoder"}):
-            raise ValueError("Stage 2 recovery requires positive epochs/batch size/accumulation "
-                             "and a known trainable_scope")
-        if scope == "encoder_decoder":
-            _require(config, ["recovery.lr_decoder"])
-            if not math.isfinite(float(config["recovery"]["lr_decoder"])) or float(config["recovery"]["lr_decoder"]) <= 0:
-                raise ValueError("recovery.lr_decoder must be positive when trainable_scope=encoder_decoder")
+        _validate_recovery_extras(config["recovery"])
+        _validate_teacher_config(config)
         if (config["recovery"].get("optimizer") != "AdamW"
                 or config["recovery"].get("schedule") != "cosine"
                 or config["recovery"].get("freeze_structure") is not True):
@@ -368,12 +362,30 @@ def _validate_allocation_extras(allocation: Mapping[str, Any]) -> None:
             raise ValueError("latency_gate warmup/measurements must be nonnegative/positive integers")
 
 
+def _stage1_ref(config: Mapping[str, Any]) -> str:
+    raw = str(config["stage1_checkpoint"])
+    return "source" if raw == "source" else str(Path(raw).resolve())
+
+
 def _load_stage1_start(config: Mapping[str, Any], device: torch.device):
     """Load the Stage 1 recovered dense checkpoint and read its remaining budget."""
     if config.get("pipeline_version") == 2 and config["stage1_checkpoint"] == "source":
         model, backbone, args, _info = _load_source(config, device)
         mlp_widths = [int(layer.mlp.fc1.out_features) for layer in backbone.encoder.layer]
-        return model, backbone, args, {"stage": "source"}, 0, mlp_widths
+        p0 = count_encoder_parameters(backbone)
+        cap_ratio = (config.get("budget") or {}).get("param_reduction_cap")
+        budget_params = int(round(p0 * float(cap_ratio))) if cap_ratio is not None else 0
+        payload = {
+            "stage": "source",
+            "source_checkpoint_path": str(Path(config["model_checkpoint"]).resolve()),
+            "source_model_family": _model_family(config),
+            "source_model_config": _source_config(config, device),
+            "dense_plan": {str(i): {"mlp": list(range(w))} for i, w in enumerate(mlp_widths)},
+            "per_layer_original_width": mlp_widths,
+            "per_layer_dense_width": mlp_widths,
+            "P0": p0,
+        }
+        return model, backbone, args, payload, budget_params, mlp_widths
     path = Path(config["stage1_checkpoint"])
     if not path.is_file():
         raise FileNotFoundError(f"Stage 1 checkpoint does not exist: {path}")
@@ -874,7 +886,7 @@ def calibrate(config: Mapping[str, Any]) -> Path:
             }
         layer_rows.append(row)
     record = {
-        "stage1_checkpoint": str(Path(config["stage1_checkpoint"]).resolve()),
+        "stage1_checkpoint": _stage1_ref(config),
         "stage1_recovery_epochs_completed": start_payload.get("recovery_epochs_completed"),
         "resolution": int(config["model"]["resolution"]),
         "mlp_widths": mlp_widths,
@@ -1067,21 +1079,30 @@ def allocate(config: Mapping[str, Any]) -> Path:
                 luts[batch].validate_context(_attn_lut_context(config, device, mlp_widths, batch),
                                              _device_name(device))
         lut = luts[max(luts)]
-        latency = read_json(config["allocation"]["x2_latency_report"])["summary"]
+        if allocation_cfg["budget_source"] == "direct_target":
+            target_r = float(config["budget"]["target_latency_ratio"])
+            rebudget = {
+                "mode": "direct_target",
+                "latency_baseline": "source",
+                "target_latency_ratio": target_r,
+                "target_vs_stage1_b": {str(b): target_r for b in luts},
+            }
+        else:
+            latency = read_json(config["allocation"]["x2_latency_report"])["summary"]
 
-        def measured(label: str) -> dict[int, float]:
-            return {b: float(latency[label][f"encoder_forward:b{b}"]["across_rounds"]["mean_ms"])
-                    for b in luts}
+            def measured(label: str) -> dict[int, float]:
+                return {b: float(latency[label][f"encoder_forward:b{b}"]["across_rounds"]["mean_ms"])
+                        for b in luts}
 
-        stage1_predicted = None
-        plan_path = config.get("pipeline_budget_path")
-        if plan_path and Path(plan_path).is_file():
-            stage1_payload_ratios = start_payload.get("pipeline_v2", {}).get("predicted_latency_ratio_b")
-            if stage1_payload_ratios:
-                stage1_predicted = {int(b): float(r) for b, r in stage1_payload_ratios.items()}
-        rebudget = rebudget_stage2(float(config["budget"]["target_latency_ratio"]),
-                                   measured(allocation_cfg["source_label"]),
-                                   measured(allocation_cfg["stage1_label"]), stage1_predicted)
+            stage1_predicted = None
+            plan_path = config.get("pipeline_budget_path")
+            if plan_path and Path(plan_path).is_file():
+                stage1_payload_ratios = start_payload.get("pipeline_v2", {}).get("predicted_latency_ratio_b")
+                if stage1_payload_ratios:
+                    stage1_predicted = {int(b): float(r) for b, r in stage1_payload_ratios.items()}
+            rebudget = rebudget_stage2(float(config["budget"]["target_latency_ratio"]),
+                                       measured(allocation_cfg["source_label"]),
+                                       measured(allocation_cfg["stage1_label"]), stage1_predicted)
     else:
         lut_path = Path(config["attention_lut_path"])
         if not lut_path.is_file():
@@ -1095,7 +1116,7 @@ def allocate(config: Mapping[str, Any]) -> Path:
     if not scores_path.is_file():
         raise FileNotFoundError(f"Stage 2 scores do not exist: {scores_path}")
     scores = read_json(scores_path)
-    if scores.get("stage1_checkpoint") != str(Path(config["stage1_checkpoint"]).resolve()):
+    if scores.get("stage1_checkpoint") != _stage1_ref(config):
         raise ValueError("stage2_scores.json belongs to a different Stage 1 checkpoint")
     if scores.get("stage1_recovery_epochs_completed") != start_payload.get("recovery_epochs_completed"):
         raise ValueError("stage2_scores.json was calibrated from a different Stage 1 recovery epoch")
@@ -1204,7 +1225,7 @@ def allocate(config: Mapping[str, Any]) -> Path:
     macs = {name: _allocation_macs(backbone, config, result)
             for name, result in report_all.items()}
     record = {
-        "stage1_checkpoint": str(Path(config["stage1_checkpoint"]).resolve()),
+        "stage1_checkpoint": _stage1_ref(config),
         "stage1_recovery_epochs_completed": start_payload.get("recovery_epochs_completed"),
         "resolution": int(config["model"]["resolution"]),
         "lut_path": str(lut_path.resolve()),
@@ -1227,10 +1248,14 @@ def allocate(config: Mapping[str, Any]) -> Path:
         record["latency_gate"] = gate_record
     if rebudget is not None:
         record["rebudget"] = rebudget
+        predicted_ratios = chosen.get("predicted_ratio_b") or {}
         record["predicted_ratio_vs_stage1_b"] = chosen.get("predicted_ratio_b")
-        record["predicted_ratio_vs_source_b"] = {
-            b: float(r) * float(rebudget["stage1_measured_ratio_b"][b])
-            for b, r in (chosen.get("predicted_ratio_b") or {}).items()}
+        if rebudget.get("latency_baseline") == "source":
+            record["predicted_ratio_vs_source_b"] = dict(predicted_ratios)
+        else:
+            record["predicted_ratio_vs_source_b"] = {
+                b: float(r) * float(rebudget["stage1_measured_ratio_b"][b])
+                for b, r in predicted_ratios.items()}
         record["allocation_status"] = chosen.get("status")
         print(f"[stage2/allocate] status={chosen.get('status')} predicted vs source: "
               f"{record['predicted_ratio_vs_source_b']}", flush=True)
@@ -1340,7 +1365,7 @@ def densify(config: Mapping[str, Any], device: torch.device | None = None) -> Pa
     if not allocation_path.is_file():
         raise FileNotFoundError(f"Stage 2 allocation does not exist: {allocation_path}")
     allocation = read_json(allocation_path)
-    if allocation.get("stage1_checkpoint") != str(Path(config["stage1_checkpoint"]).resolve()):
+    if allocation.get("stage1_checkpoint") != _stage1_ref(config):
         raise ValueError("stage2_allocation.json belongs to a different Stage 1 checkpoint")
     stage2_plan = {int(block): spec for block, spec in allocation["stage2_plan"].items()}
     policy = str(config["densify"]["qk_scale_policy"])
@@ -1412,8 +1437,9 @@ def densify(config: Mapping[str, Any], device: torch.device | None = None) -> Pa
     metadata.pop("recovery_optimizer_steps", None)
     metadata.update({
         "stage": "stage2_dense_unrecovered",
+        "source_model_family": _model_family(config),
         "stage1_dense_plan": {str(k): v for k, v in stage1_plan.items()},
-        "stage1_checkpoint_path": str(Path(config["stage1_checkpoint"]).resolve()),
+        "stage1_checkpoint_path": _stage1_ref(config),
         "stage1_recovery_epochs_completed": start_payload.get("recovery_epochs_completed"),
         "stage2_plan": {str(block): spec for block, spec in stage2_plan.items()},
         "qk_scale_policy": policy,
@@ -1487,7 +1513,7 @@ def densify(config: Mapping[str, Any], device: torch.device | None = None) -> Pa
 
 
 def _reuse_check(config: Mapping[str, Any], record: Mapping[str, Any], label: str) -> None:
-    if record.get("stage1_checkpoint") != str(Path(config["stage1_checkpoint"]).resolve()):
+    if record.get("stage1_checkpoint") != _stage1_ref(config):
         raise ValueError(f"{label} belongs to a different Stage 1 checkpoint; "
                          "delete the artifact or use a new output_dir")
 
@@ -1496,7 +1522,7 @@ def _reuse_dense_checkpoint(config: Mapping[str, Any], path: Path,
                             allocation: Mapping[str, Any], stage1_epoch: Any,
                             recovered: bool = False) -> None:
     payload = torch.load(path, map_location="cpu", weights_only=False)
-    if (payload.get("stage1_checkpoint_path") != str(Path(config["stage1_checkpoint"]).resolve())
+    if (payload.get("stage1_checkpoint_path") != _stage1_ref(config)
             or payload.get("stage2_plan") != allocation.get("stage2_plan")
             or payload.get("stage1_recovery_epochs_completed") != stage1_epoch
             or ("target_resolution" in payload
@@ -1514,7 +1540,7 @@ def run_all(config: Mapping[str, Any], config_path: Path) -> None:
     output = Path(config["output_dir"])
     output.mkdir(parents=True, exist_ok=True)
     device, _seed = _configure_runtime(config)
-    _model, _backbone, _args, start_payload, _budget, widths = _load_stage1_start(config, device)
+    _model, _backbone, _args, start_payload, budget_params, widths = _load_stage1_start(config, device)
     stage1_epoch = start_payload.get("recovery_epochs_completed")
     del _model
     v2 = config.get("pipeline_version") == 2
@@ -1527,8 +1553,8 @@ def run_all(config: Mapping[str, Any], config_path: Path) -> None:
     ))
     if v2:
         batches = [int(b) for b in config["latency_context"]["batch_sizes"]]
-        lut_paths = [Path(str(config["attention_lut_path"]).format(batch=b)) for b in batches]
-        lut_path = lut_paths[-1]
+        lut_path = Path(str(config["attention_lut_path"]))
+        lut_paths = [Path(str(lut_path).format(batch=b)) for b in batches]
         if any(not p.is_file() for p in lut_paths):
             if external_lut:
                 missing = [str(p) for p in lut_paths if not p.is_file()]
@@ -1572,6 +1598,13 @@ def run_all(config: Mapping[str, Any], config_path: Path) -> None:
                 or allocation.get("lut_path") != str(lut_path.resolve())
                 or allocation.get("stage1_recovery_epochs_completed") != stage1_epoch):
             raise ValueError("Saved Stage 2 allocation uses a different budget policy or LUT")
+        if v2 and allocation_cfg["budget_source"] == "direct_target":
+            rebudget = allocation.get("rebudget") or {}
+            if (rebudget.get("latency_baseline") != "source"
+                    or rebudget.get("target_latency_ratio") != float(config["budget"]["target_latency_ratio"])
+                    or allocation.get("budget_params") != budget_params):
+                raise ValueError("Saved Stage 2 direct-target allocation differs from the requested "
+                                 "source baseline or budget; use a new output_dir")
     else:
         allocate(config)
         allocation = read_json(allocation_path)

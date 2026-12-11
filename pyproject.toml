@@ -27,6 +27,9 @@ dependencies = [
   "transformers==4.47.1"
 ]
 
+[project.optional-dependencies]
+mlflow = ["mlflow>=3.5,<4"]
+
 [dependency-groups]
 dev = [
   "pytest>=8.3,<9",
