@@ -31,7 +31,6 @@ from rfdetr.datasets.coco import compute_multi_scale_scales
 from rfdetr.datasets.coco_eval import CocoEvaluator
 from rfdetr.util.logger import get_logger
 from rfdetr.util.misc import get_world_size
-from rfdetr.util.experiment_tracking import log_metrics
 from rfdetr.util.training_progress import TrainingProgress
 
 try:
@@ -232,30 +231,10 @@ def train_one_epoch(
                     "avg_loss": f"{log_dict['loss']:.4f}",
                 }
             )
-            if utils.is_main_process():
-                progress = progress_iter.format_dict
-                elapsed = float(progress.get("elapsed") or 0.0)
-                eta_seconds = progress.get("remaining")
-                if eta_seconds is None:
-                    eta_seconds = (elapsed / (data_iter_step + 1)
-                                   * max(len(data_loader) - data_iter_step - 1, 0))
-                log_metrics({
-                    "progress.train.epoch": epoch + 1,
-                    "progress.train.batch": data_iter_step + 1,
-                    "progress.train.fraction": (data_iter_step + 1) / max(len(data_loader), 1),
-                    "progress.train.eta_seconds": max(float(eta_seconds), 0.0),
-                    "loss.train.current.loss": loss_value,
-                    "loss.train.running_mean.loss": metric_logger.meters["loss"].global_avg,
-                }, step=it + 1)
     if training_progress is not None:
         training_progress.finish_epoch()
     # gather the stats from all processes
     metric_logger.synchronize_between_processes()
-    if use_progress_bar and utils.is_main_process():
-        log_metrics({
-            "progress.train.epoch_complete": epoch + 1,
-            "loss.train.epoch_mean.loss": metric_logger.meters["loss"].global_avg,
-        }, step=start_steps + len(data_loader))
     logger.info(f"Epoch {epoch + 1} stats: {metric_logger}")
     return {k: meter.global_avg for k, meter in metric_logger.meters.items()}
 

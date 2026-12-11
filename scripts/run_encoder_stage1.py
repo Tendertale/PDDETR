@@ -66,7 +66,6 @@ from rfdetr.models.backbone.encoder_pruning import (
 )
 from rfdetr.models.backbone.encoder_scores import nvit_mlp_channel_scores
 from rfdetr.util.get_param_dicts import get_param_dict
-from rfdetr.util.experiment_tracking import tracked_entrypoint
 from rfdetr.util.training_progress import TrainingProgress
 from rfdetr.util.utils import ModelEma
 from rfdetr.util.wandb_logger import (
@@ -2828,7 +2827,6 @@ def run_all(config: Mapping[str, Any], config_path: Path) -> None:
         evaluate_after(config)
 
 
-@tracked_entrypoint("run_encoder_stage1", worker_commands=("__lut-worker",))
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", nargs="?", help="Action or, for JSON action mode, a config file path")

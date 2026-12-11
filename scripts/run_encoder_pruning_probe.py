@@ -41,7 +41,6 @@ from rfdetr.models.backbone.encoder_scores import (
     snp_value_scores,
 )
 from rfdetr.models.backbone.encoder_motivation import percentile, summarize_outputs
-from rfdetr.util.experiment_tracking import log_event, tracked_entrypoint
 
 
 def write_json(path: Path, payload: object) -> None:
@@ -52,7 +51,6 @@ def write_json(path: Path, payload: object) -> None:
 
 def report(output: Path, phase: str, **data: object) -> None:
     payload = {"phase": phase, "time": time.strftime("%Y-%m-%d %H:%M:%S"), **data}
-    log_event(phase, payload)
     write_json(output / "status.json", payload)
     print(json.dumps(payload, ensure_ascii=False), flush=True)
 
@@ -433,7 +431,6 @@ def run(cli, output: Path):
     report(output, "completed", selected=best["candidate"], candidates=len(candidate_rows))
 
 
-@tracked_entrypoint("run_encoder_pruning_probe")
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--weights", type=Path, required=True)

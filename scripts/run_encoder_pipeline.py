@@ -34,13 +34,6 @@ SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(SCRIPTS))
 
-from rfdetr.util.experiment_tracking import (
-    encoder_report_metrics,
-    log_artifact,
-    log_metrics,
-    tracking_run,
-)
-
 
 def _read(path: Path) -> dict[str, Any]:
     return json.loads(Path(path).read_text(encoding="utf-8-sig"))
@@ -335,10 +328,7 @@ class Pipeline:
             "evidence": {"latency": "measured", "ap": "measured", "structure": "structural",
                          "plan": "design_prediction"},
         }
-        report_path = self.root / "pipeline_report.json"
-        _write(report_path, payload)
-        log_metrics(encoder_report_metrics(payload))
-        log_artifact(report_path)
+        _write(self.root / "pipeline_report.json", payload)
         lines = ["# Encoder 剪枝管线 v2 结果", "",
                  f"- 延迟目标（Encoder 前向，三个 batch 都要满足）：≤ {target}；判定：`{verdict}`", ""]
         lines += ["| batch | stage1 比例 | stage2（最终）比例 |", "|---:|---:|---:|"]
@@ -373,15 +363,7 @@ def main() -> None:
         raise SystemExit("run_encoder_pipeline.py requires pipeline_version=2")
     if cli.smoke:
         config = _smoke(config)
-    pipeline = Pipeline(config)
-    params = {
-        "resolution": config.get("model", {}).get("resolution"),
-        "batch_sizes": pipeline.batches,
-        "smoke": pipeline.smoke,
-    }
-    tags = {"pmdetr.kind": "encoder_pipeline", "pmdetr.source": "execution"}
-    with tracking_run(f"encoder_pipeline:{pipeline.root.name}", params=params, tags=tags):
-        pipeline.run(cli.only)
+    Pipeline(config).run(cli.only)
 
 
 if __name__ == "__main__":

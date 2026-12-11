@@ -318,7 +318,6 @@ class TrainConfig(BaseModel):
     progress_bar: bool = False  # Enable tqdm progress bars during training and evaluation epochs.
     tensorboard: bool = True
     wandb: bool = False
-    mlflow: bool = False
     clearml: bool = False
     project: Optional[str] = None
     run: Optional[str] = None

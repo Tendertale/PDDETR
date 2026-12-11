@@ -51,7 +51,6 @@ from rfdetr.main import Model
 from rfdetr.util.coco_classes import COCO_CLASSES
 from rfdetr.util.metrics import (
     MetricsClearMLSink,
-    MetricsMLFlowSink,
     MetricsPlotSink,
     MetricsTensorBoardSink,
     MetricsWandBSink,
@@ -238,16 +237,6 @@ class RFDETR:
             )
             self.callbacks["on_fit_epoch_end"].append(metrics_wandb_sink.update)
             self.callbacks["on_train_end"].append(metrics_wandb_sink.close)
-
-        if config.mlflow:
-            metrics_mlflow_sink = MetricsMLFlowSink(
-                output_dir=config.output_dir,
-                experiment_name=config.project,
-                run_name=config.run,
-                config=config.model_dump(),
-            )
-            self.callbacks["on_fit_epoch_end"].append(metrics_mlflow_sink.update)
-            self.callbacks["on_train_end"].append(metrics_mlflow_sink.close)
 
         if config.clearml:
             metrics_clearml_sink = MetricsClearMLSink(

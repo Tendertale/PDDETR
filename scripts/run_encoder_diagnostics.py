@@ -53,7 +53,6 @@ from rfdetr.models.backbone.encoder_pruning import (
     save_stage1_checkpoint,
     validate_stage1_dense_structure,
 )
-from rfdetr.util.experiment_tracking import log_event, log_metrics, tracked_entrypoint
 from run_encoder_stage1 import (
     _configure_runtime,
     _features,
@@ -104,7 +103,6 @@ class DiagProgress:
 
     def phase(self, text: str) -> None:
         print(f"[{self.label}] {text}", flush=True)
-        log_event("diagnostics.progress", {"phase": f"{self.label}: {text}"})
         self.last = time.perf_counter()
 
     def image(self, variant: int, variants: int, index: int, total: int,
@@ -119,15 +117,6 @@ class DiagProgress:
                str(timedelta(seconds=int((now - self.started) / done * max(overall - done, 0)))))
         print(f"[{self.label}] variant {variant}/{variants} image {index}/{total} ETA {eta}"
               + (f" {extra}" if extra else ""), flush=True)
-        prefix = f"progress.{self.label}"
-        log_metrics({
-            f"{prefix}.variant": variant,
-            f"{prefix}.variants": variants,
-            f"{prefix}.image": index,
-            f"{prefix}.images_total": total,
-            f"{prefix}.overall_fraction": done / overall if overall else 0.0,
-            f"{prefix}.eta_seconds": max(overall - done, 0) * (now - self.started) / done if done else 0.0,
-        }, step=done)
 
 
 def _action_dir(config: Mapping[str, Any], action: str) -> Path:
@@ -1092,7 +1081,6 @@ def action_make_identity_dense(config: Mapping[str, Any], out: Path, device: tor
 # ------------------------------------------------------------------ main
 
 
-@tracked_entrypoint("run_encoder_diagnostics")
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", nargs="?", help="Action or, for JSON action mode, a config file path")

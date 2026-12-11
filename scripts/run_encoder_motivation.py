@@ -39,7 +39,6 @@ from rfdetr.models.backbone.encoder_motivation import (
 from rfdetr.models.backbone.encoder_pruning import (
     count_encoder_parameters, encoder_macs, plan_from_ledger, prune_encoder,
 )
-from rfdetr.util.experiment_tracking import tracked_entrypoint
 from run_encoder_pruning_probe import (
     attention_scores, dataset, feature_metrics, gradient_scores, images, images_by_ids,
     load_detector, make_plan, paired_latency, report, write_json,
@@ -1543,7 +1542,6 @@ def recover(cli):
               "scoring_protocol": SCORING_PROTOCOL, "user_acceptance": "PENDING"})
 
 
-@tracked_entrypoint("run_encoder_motivation")
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="mode", required=True)

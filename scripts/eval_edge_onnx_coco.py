@@ -177,29 +177,17 @@ def main() -> None:
 
     metrics = coco_eval(args.coco_root, predictions,
                         image_ids=ids if args.image_ids else None)
-    datasets = "coco_val2017" if len(ids) >= 4900 else f"coco_val{len(ids)}"
     metrics["model"] = str(args.onnx)
     metrics["decoder"] = args.decoder
     metrics["res"] = res
     metrics["images"] = len(ids)
-    metrics["datasets"] = datasets
-    metrics["edge_metrics"] = {
-        "mAP": round(metrics["AP"] * 100.0, 4),
-        "AP50": round(metrics["AP50"] * 100.0, 4),
-        "AP75": round(metrics["AP75"] * 100.0, 4),
-        "APs": round(metrics["APs"] * 100.0, 4),
-        "APm": round(metrics["APm"] * 100.0, 4),
-        "APl": round(metrics["APl"] * 100.0, 4),
-        "AR100": round(metrics["AR@100"] * 100.0, 4),
-    }
     if meta:
         if "model_family" in meta:
             metrics["model_family"] = str(meta["model_family"])
         if "decoder_layers" in meta:
             metrics["decoder_layers"] = int(meta["decoder_layers"])
     (args.out / "ap.json").write_text(json.dumps(metrics, indent=2))
-    print(f"[eval] mAP={metrics['edge_metrics']['mAP']:.2f} "
-          f"AP50={metrics['edge_metrics']['AP50']:.2f} ({datasets}) "
+    print(f"[eval] AP={metrics['AP']:.4f} AP50={metrics['AP50']:.4f} "
           f"-> {args.out / 'ap.json'}", flush=True)
 
 

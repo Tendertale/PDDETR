@@ -50,7 +50,6 @@ from rfdetr.models.backbone.encoder_scores import (
     snp_value_scores,
     taylor_attention_unit_scores,
 )
-from rfdetr.util.experiment_tracking import tracked_entrypoint
 from rfdetr.util.wandb_logger import (
     EncoderWandbLogger,
     get_active_wandb_logger,
@@ -1634,7 +1633,6 @@ def run_all(config: Mapping[str, Any], config_path: Path) -> None:
         evaluate_after(config, files=STAGE2_FILES, validate=False)
 
 
-@tracked_entrypoint("run_encoder_stage2", worker_commands=("__attn-lut-worker",))
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", nargs="?", help="Action or, for JSON action mode, a config file path")
