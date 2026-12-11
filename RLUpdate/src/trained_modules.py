@@ -12,7 +12,7 @@ from torch import nn
 from RLUpdate.catalog.provenance import sha256_file
 from rfdetr.models.backbone.encoder_pruning import (
     compressed_encoder_stage,
-    load_compressed_encoder_checkpoint,
+    restore_compressed_encoder_checkpoint,
 )
 from rfdetr.models.backbone.ffn_routing import (
     FullLightDynamicFFN,
@@ -124,7 +124,7 @@ def load_dynamic_backbone_modules(
                 f"compressed Encoder model_size mismatch: {model_size!r} != {expected_model_size!r}"
             )
         detector = unwrap_detector(wrapper)
-        load_compressed_encoder_checkpoint(artifact, detector, next(detector.parameters()).device)
+        restore_compressed_encoder_checkpoint(payload, detector, next(detector.parameters()).device)
         return DynamicBackboneLoadReport(
             artifact_path=artifact,
             artifact_sha256=sha256_file(artifact),

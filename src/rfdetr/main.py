@@ -101,13 +101,11 @@ class Model:
                 checkpoint = torch.load(args.pretrain_weights, map_location="cpu", weights_only=False)
 
             from rfdetr.models.backbone.encoder_pruning import (
-                compressed_encoder_stage, load_compressed_encoder_checkpoint,
+                compressed_encoder_stage, restore_compressed_encoder_checkpoint,
             )
             if compressed_encoder_stage(checkpoint) is not None:
                 logger.info("Loading compressed-encoder stage checkpoint")
-                self.model, _ = load_compressed_encoder_checkpoint(
-                    args.pretrain_weights, self.model, "cpu"
-                )
+                self.model, _ = restore_compressed_encoder_checkpoint(checkpoint, self.model, "cpu")
             else:
                 # Extract class_names from checkpoint if available
                 if "args" in checkpoint and hasattr(checkpoint["args"], "class_names"):

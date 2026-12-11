@@ -277,14 +277,53 @@ def load_stage1_checkpoint(
 ) -> tuple[nn.Module, dict[str, object]]:
     """Rebuild Stage 1 MLP shapes and recorded decoder depth before strict loading."""
     payload = torch.load(path, map_location="cpu", weights_only=False)
+    return _restore_stage1_checkpoint(payload, model, device, require_recovery_epochs)
+
+
+def _validate_checkpoint_stage(
+    payload: object, stage: int, require_recovery_epochs: int | None,
+) -> dict[str, object]:
+    recovered = f"stage{stage}_dense_recovered"
     if require_recovery_epochs is not None:
-        completed = payload.get("recovery_epochs_completed") if isinstance(payload, dict) else None
-        if payload.get("stage") != "stage1_dense_recovered" or int(completed or 0) != int(require_recovery_epochs):
+        if (not isinstance(payload, dict) or payload.get("stage") != recovered
+                or int(payload.get("recovery_epochs_completed") or 0) != int(require_recovery_epochs)):
             raise ValueError(
-                f"Stage 1 checkpoint does not hold exactly {require_recovery_epochs} recovery epochs")
+                f"Stage {stage} checkpoint does not hold exactly {require_recovery_epochs} recovery epochs"
+            )
     if not isinstance(payload, dict) or payload.get("stage") not in {
-            "stage1_dense_unrecovered", "stage1_dense_recovered"}:
-        raise ValueError("Not a Stage 1 dense detector checkpoint")
+            f"stage{stage}_dense_unrecovered", recovered}:
+        raise ValueError(f"Not a Stage {stage} dense detector checkpoint")
+    return payload
+
+
+def _checkpoint_backbone(model: nn.Module, stage: int) -> WindowedDinov2WithRegistersBackbone:
+    backbone = _backbone(model)
+    if (len(backbone.encoder.layer) != 12 or backbone.config.hidden_size != 384
+            or len(backbone.config.out_features) != 4):
+        raise ValueError(f"Stage {stage} checkpoint requires the twelve-layer, hidden-384, four-output Small Encoder")
+    return backbone
+
+
+def _load_checkpoint_state(
+    model: nn.Module,
+    backbone: WindowedDinov2WithRegistersBackbone,
+    state: Mapping[str, torch.Tensor],
+    device: torch.device | str,
+    decoder_layers: int | None,
+) -> None:
+    if decoder_layers is not None:
+        truncate_decoder_layers(model, decoder_layers)
+    model.load_state_dict(_align_position_embeddings(state, backbone), strict=True)
+    model.to(device).eval()
+
+
+def _restore_stage1_checkpoint(
+    payload: object,
+    model: nn.Module,
+    device: torch.device | str,
+    require_recovery_epochs: int | None = None,
+) -> tuple[nn.Module, dict[str, object]]:
+    payload = _validate_checkpoint_stage(payload, 1, require_recovery_epochs)
     plan = payload.get("dense_plan")
     state = payload.get("full_detector_state_dict")
     if not isinstance(plan, Mapping) or not isinstance(state, Mapping):
@@ -302,10 +341,7 @@ def load_stage1_checkpoint(
             recorded[int(block)] = [int(index) for index in indices]
         if recorded != {block: list(spec["mlp"]) for block, spec in normalized_plan.items()}:
             raise ValueError("Stage 1 checkpoint keep indices differ from its dense plan")
-    backbone = _backbone(model)
-    if (len(backbone.encoder.layer) != 12 or backbone.config.hidden_size != 384
-            or len(backbone.config.out_features) != 4):
-        raise ValueError("Stage 1 checkpoint requires the twelve-layer, hidden-384, four-output Small Encoder")
+    backbone = _checkpoint_backbone(model, 1)
     original_widths = [layer.mlp.fc1.out_features for layer in backbone.encoder.layer]
     expected_original = payload.get("per_layer_original_width")
     if expected_original is not None and list(expected_original) != original_widths:
@@ -332,11 +368,7 @@ def load_stage1_checkpoint(
                             for layer in dense_backbone.encoder.layer]
     if expected_head_indices is not None and list(expected_head_indices) != current_head_indices:
         raise ValueError("Stage 1 checkpoint changed original head indices")
-    decoder_layers = payload.get("decoder_layers")
-    if decoder_layers is not None:
-        truncate_decoder_layers(model, decoder_layers)
-    model.load_state_dict(_align_position_embeddings(state, backbone), strict=True)
-    model.to(device).eval()
+    _load_checkpoint_state(model, backbone, state, device, payload.get("decoder_layers"))
     return model, payload
 
 
@@ -562,14 +594,16 @@ def load_stage2_checkpoint(
 ) -> tuple[nn.Module, dict[str, object]]:
     """Rebuild Stage 1 + Stage 2 dense shapes before strict full-detector loading."""
     payload = torch.load(path, map_location="cpu", weights_only=False)
-    if require_recovery_epochs is not None:
-        completed = payload.get("recovery_epochs_completed") if isinstance(payload, dict) else None
-        if payload.get("stage") != "stage2_dense_recovered" or int(completed or 0) != int(require_recovery_epochs):
-            raise ValueError(
-                f"Stage 2 checkpoint does not hold exactly {require_recovery_epochs} recovery epochs")
-    if not isinstance(payload, dict) or payload.get("stage") not in {
-            "stage2_dense_unrecovered", "stage2_dense_recovered"}:
-        raise ValueError("Not a Stage 2 dense detector checkpoint")
+    return _restore_stage2_checkpoint(payload, model, device, require_recovery_epochs)
+
+
+def _restore_stage2_checkpoint(
+    payload: object,
+    model: nn.Module,
+    device: torch.device | str,
+    require_recovery_epochs: int | None = None,
+) -> tuple[nn.Module, dict[str, object]]:
+    payload = _validate_checkpoint_stage(payload, 2, require_recovery_epochs)
     stage1_plan = payload.get("stage1_dense_plan")
     stage2_plan = payload.get("stage2_plan")
     state = payload.get("full_detector_state_dict")
@@ -583,10 +617,7 @@ def load_stage2_checkpoint(
         raise ValueError("Stage 2 checkpoint stage1 plan contains non-MLP pruning actions")
     if any(set(spec) - {"qk", "v"} or not spec for spec in normalized_s2.values()):
         raise ValueError("Stage 2 checkpoint plan may contain nonempty qk/v index lists only")
-    backbone = _backbone(model)
-    if (len(backbone.encoder.layer) != 12 or backbone.config.hidden_size != 384
-            or len(backbone.config.out_features) != 4):
-        raise ValueError("Stage 2 checkpoint requires the twelve-layer, hidden-384, four-output Small Encoder")
+    backbone = _checkpoint_backbone(model, 2)
     build_stage1_dense_model(model, normalized_s1)
     _ledger, folds = build_stage2_dense_model(model, normalized_s2, policy)
     saved_folds = payload.get("qk_scale_fold")
@@ -597,10 +628,9 @@ def load_stage2_checkpoint(
             saved = saved_folds.get(str(block), saved_folds.get(block))
             if saved is None or abs(float(saved) - factor) > 1e-6:
                 raise ValueError(f"Stage 2 checkpoint fold factor differs at block {block}")
-    if payload.get("decoder_layers") is not None:
-        truncate_decoder_layers(model, int(payload["decoder_layers"]))
-    model.load_state_dict(_align_position_embeddings(state, backbone), strict=True)
-    model.to(device).eval()
+    decoder_layers = payload.get("decoder_layers")
+    _load_checkpoint_state(model, backbone, state, device,
+                           int(decoder_layers) if decoder_layers is not None else None)
     return model, payload
 
 
@@ -626,9 +656,18 @@ def load_compressed_encoder_checkpoint(
 ) -> tuple[nn.Module, dict[str, object]]:
     """Rebuild the recorded dense shapes, then strictly load a stage checkpoint."""
     payload = torch.load(path, map_location="cpu", weights_only=False)
+    return restore_compressed_encoder_checkpoint(payload, model, device)
+
+
+def restore_compressed_encoder_checkpoint(
+    payload: object,
+    model: nn.Module,
+    device: torch.device | str,
+) -> tuple[nn.Module, dict[str, object]]:
+    """Apply an already deserialized checkpoint after reconstructing its topology."""
     stage = compressed_encoder_stage(payload)
     if stage is None:
         raise ValueError("Not a compressed-encoder stage checkpoint")
     if stage.startswith("stage1_"):
-        return load_stage1_checkpoint(path, model, device)
-    return load_stage2_checkpoint(path, model, device)
+        return _restore_stage1_checkpoint(payload, model, device)
+    return _restore_stage2_checkpoint(payload, model, device)

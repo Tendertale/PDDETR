@@ -22,11 +22,8 @@ from pathlib import Path
 
 import torch
 
-from rfdetr.config import RFDETRMediumConfig, RFDETRNanoConfig
 from rfdetr.datasets.coco import CocoDetection, make_coco_transforms
-from rfdetr.main import populate_args
-from rfdetr.models import build_criterion_and_postprocessors, build_model
-from rfdetr.models.backbone.dinov2_with_windowed_attn import WindowedDinov2WithRegistersBackbone
+from rfdetr.models import build_criterion_and_postprocessors
 from rfdetr.models.backbone.encoder_pruning import (
     count_encoder_parameters,
     encoder_macs,
@@ -41,6 +38,7 @@ from rfdetr.models.backbone.encoder_scores import (
     snp_value_scores,
 )
 from rfdetr.models.backbone.encoder_motivation import percentile, summarize_outputs
+from rfdetr.models.detector_loading import load_detector
 
 
 def write_json(path: Path, payload: object) -> None:
@@ -53,27 +51,6 @@ def report(output: Path, phase: str, **data: object) -> None:
     payload = {"phase": phase, "time": time.strftime("%Y-%m-%d %H:%M:%S"), **data}
     write_json(output / "status.json", payload)
     print(json.dumps(payload, ensure_ascii=False), flush=True)
-
-
-def load_detector(weights: Path, device: torch.device, *, family: str = "rfdetr_medium"):
-    if family not in {"rfdetr_medium", "rfdetr_nano"}:
-        raise ValueError(f"Unsupported model family: {family!r}")
-    config_cls = RFDETRNanoConfig if family == "rfdetr_nano" else RFDETRMediumConfig
-    config = config_cls(pretrain_weights=str(weights), device=device.type)
-    args = populate_args(**config.model_dump())
-    model = build_model(args)
-    checkpoint = torch.load(weights, map_location="cpu", weights_only=False)
-    state = checkpoint["model"] if "model" in checkpoint else checkpoint
-    incompatible = model.load_state_dict(state, strict=False)
-    encoder_missing = [key for key in incompatible.missing_keys if key.startswith("backbone.0.encoder.encoder.")]
-    encoder_unexpected = [key for key in incompatible.unexpected_keys if key.startswith("backbone.0.encoder.encoder.")]
-    if encoder_missing or encoder_unexpected:
-        raise RuntimeError(f"Encoder checkpoint mismatch: missing={encoder_missing[:8]}, unexpected={encoder_unexpected[:8]}")
-    backbone = model.backbone[0].encoder.encoder
-    if not isinstance(backbone, WindowedDinov2WithRegistersBackbone):
-        raise TypeError(f"Unexpected Encoder type: {type(backbone).__name__}")
-    model.to(device).eval()
-    return model, backbone, args, {"missing": incompatible.missing_keys, "unexpected": incompatible.unexpected_keys}
 
 
 def dataset(root: Path, split: str, resolution: int) -> CocoDetection:

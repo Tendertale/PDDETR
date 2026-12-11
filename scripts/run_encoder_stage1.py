@@ -27,10 +27,8 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
-from rfdetr.config import RFDETRMediumConfig, RFDETRNanoConfig
 from rfdetr.datasets.coco import CocoDetection, make_coco_transforms_square_div_64
-from rfdetr.main import populate_args
-from rfdetr.models import build_criterion_and_postprocessors, build_model
+from rfdetr.models import build_criterion_and_postprocessors
 from rfdetr.models.backbone.encoder_distill import gt_anchored_positive_soft_kd
 from rfdetr.models.backbone.encoder_iterative import (
     MLPWidthLatencyLUT,
@@ -51,20 +49,28 @@ from rfdetr.models.backbone.encoder_feasibility import (
     mac_reduction_estimate,
     stage2_upper_bound_estimate,
 )
-from rfdetr.models.backbone.encoder_motivation import assert_small_reference
 from rfdetr.models.backbone.encoder_pruning import (
     build_stage1_dense_model,
     compressed_encoder_stage,
     count_encoder_parameters,
     encoder_macs,
-    load_compressed_encoder_checkpoint,
     load_stage1_checkpoint,
     prune_encoder,
+    restore_compressed_encoder_checkpoint,
     save_stage1_checkpoint,
     truncate_decoder_layers,
     validate_stage1_dense_structure,
 )
 from rfdetr.models.backbone.encoder_scores import nvit_mlp_channel_scores
+from rfdetr.models.detector_loading import (
+    SUPPORTED_MODEL_FAMILIES,
+    build_detector,
+    load_dense_detector as _load_dense_model,
+    load_source_detector as _load_source,
+    pruning_model_family as _model_family,
+    source_detector_config as _source_config,
+    validate_supported_resolution,
+)
 from rfdetr.util.get_param_dicts import get_param_dict
 from rfdetr.util.training_progress import TrainingProgress
 from rfdetr.util.utils import ModelEma
@@ -74,7 +80,7 @@ from rfdetr.util.wandb_logger import (
     validate_wandb_config,
 )
 from run_encoder_pruning_probe import dataset as evaluation_dataset
-from run_encoder_pruning_probe import load_detector, report, write_json
+from run_encoder_pruning_probe import report, write_json
 from run_encoder_motivation import measure_ap
 
 
@@ -98,37 +104,6 @@ def _require(config: Mapping[str, Any], names: Sequence[str]) -> None:
     missing = [name for name in names if _value(config, name) is None]
     if missing:
         raise ValueError("Fill required config fields before this action: " + ", ".join(missing))
-
-
-SUPPORTED_RESOLUTIONS = frozenset({384, 416, 448, 576})
-SUPPORTED_MODEL_FAMILIES = frozenset({"rfdetr_medium", "rfdetr_nano"})
-
-
-def _model_family(config: Mapping[str, Any]) -> str:
-    """Return validated model family (defaulting to rfdetr_medium for legacy callers)."""
-    family = str((config.get("model") or {}).get("family") or "rfdetr_medium")
-    if family not in SUPPORTED_MODEL_FAMILIES:
-        raise ValueError(
-            f"Unsupported model.family={family!r}; expected one of {sorted(SUPPORTED_MODEL_FAMILIES)}"
-        )
-    return family
-
-
-def _expected_source_resolution(family: str) -> int:
-    return 384 if family == "rfdetr_nano" else 576
-
-
-def validate_supported_resolution(resolution: Any, *, divisor: int = 32) -> int:
-    """Validate an encoder input resolution in {384, 416, 448, 576} divisible by patch_size*num_windows."""
-    if isinstance(resolution, bool):
-        raise ValueError("model.resolution must be an integer in {384, 416, 448, 576}")
-    value = int(resolution)
-    if value not in SUPPORTED_RESOLUTIONS or value % divisor != 0:
-        raise ValueError(
-            f"Unsupported model.resolution={value}; expected one of {sorted(SUPPORTED_RESOLUTIONS)} "
-            f"divisible by {divisor}"
-        )
-    return value
 
 
 def _validate_optional_decoder_layers(model_cfg: Mapping[str, Any]) -> int | None:
@@ -670,38 +645,6 @@ def _device_name(device: torch.device) -> str:
     return platform.processor() or platform.machine() or "CPU"
 
 
-def _source_config(config: Mapping[str, Any], device: torch.device) -> dict[str, Any]:
-    family = _model_family(config)
-    config_cls = RFDETRNanoConfig if family == "rfdetr_nano" else RFDETRMediumConfig
-    model_config = config_cls(
-        pretrain_weights=str(Path(config["model_checkpoint"]).resolve()),
-        device=device.type,
-    ).model_dump()
-    return json.loads(json.dumps(model_config, default=str))
-
-
-def _load_source(config: Mapping[str, Any], device: torch.device,
-                 resolution: int | None = None):
-    family = _model_family(config)
-    model, backbone, args, incompatible = load_detector(
-        Path(config["model_checkpoint"]), device, family=family)
-    if incompatible["missing"] or incompatible["unexpected"]:
-        raise RuntimeError(
-            "Source detector checkpoint is incomplete or incompatible: "
-            f"missing={incompatible['missing'][:8]}, unexpected={incompatible['unexpected'][:8]}"
-        )
-    expected_res = _expected_source_resolution(family)
-    if int(args.resolution) != expected_res:
-        raise ValueError(f"Loaded {family} source detector resolution must be {expected_res}, got {args.resolution}")
-    divisor = int(args.patch_size) * int(args.num_windows)
-    raw_res = config["model"]["resolution"] if resolution is None else resolution
-    target_resolution = validate_supported_resolution(raw_res, divisor=divisor)
-    assert_small_reference(backbone)
-    args.resolution = target_resolution
-    model.backbone[0].encoder.shape = (target_resolution, target_resolution)
-    return model.to(device).eval(), backbone, args, incompatible
-
-
 def _load_teacher(config: Mapping[str, Any], device: torch.device, resolution: int):
     settings = config.get("teacher", {})
     checkpoint = settings.get("checkpoint", "same_as_model_checkpoint")
@@ -722,17 +665,14 @@ def _load_teacher(config: Mapping[str, Any], device: torch.device, resolution: i
             elif (source_cfg.get("resolution"), source_cfg.get("dec_layers")) == (576, 4):
                 family = "rfdetr_medium"
         family = family or _model_family(config)
-        del raw, source, source_cfg
         if family not in SUPPORTED_MODEL_FAMILIES:
             raise ValueError(f"Unsupported teacher model family: {family!r}")
         if stage is not None:
-            config_cls = RFDETRNanoConfig if family == "rfdetr_nano" else RFDETRMediumConfig
-            # A checkpoint path prevents build_model from downloading DINOv2 initialization weights.
-            args = populate_args(**config_cls(pretrain_weights=str(path), device=device.type).model_dump())
-            teacher = build_model(args)
-            teacher, _ = load_compressed_encoder_checkpoint(str(path), teacher, device)
+            teacher, args = build_detector(family, path, device)
+            teacher, _ = restore_compressed_encoder_checkpoint(raw, teacher, device)
             backbone = teacher.backbone[0].encoder.encoder
         else:
+            del raw, source
             source_config = {"model_checkpoint": str(path),
                              "model": {"family": family, "resolution": resolution}}
             teacher, backbone, args, _ = _load_source(source_config, device, resolution=resolution)
@@ -2074,21 +2014,6 @@ def densify_stage1(config: Mapping[str, Any], device: torch.device | None = None
         }})
     print(f"Wrote strict-reloadable Stage 1 dense checkpoint: {checkpoint_path}", flush=True)
     return checkpoint_path
-
-
-def _load_dense_model(config: Mapping[str, Any], checkpoint_path: Path, device: torch.device,
-                      require_recovery_epochs: int | None = None,
-                      loader: Callable = load_stage1_checkpoint):
-    model, _backbone, args, _incompatible = _load_source(config, device)
-    model, payload = loader(str(checkpoint_path), model, device,
-                            require_recovery_epochs=require_recovery_epochs)
-    if Path(payload["source_checkpoint_path"]).resolve() != Path(config["model_checkpoint"]).resolve():
-        raise ValueError("Dense checkpoint was built from a different source model checkpoint")
-    if payload.get("source_model_config") != _source_config(config, device):
-        raise ValueError("Dense checkpoint source model config differs from the current RF-DETR Medium config")
-    if payload.get("decoder_layers") is not None:
-        args.dec_layers = int(payload["decoder_layers"])
-    return model, model.backbone[0].encoder.encoder, args, payload
 
 
 def _baseline_ap(config: Mapping[str, Any], device: torch.device) -> dict[str, Any]:

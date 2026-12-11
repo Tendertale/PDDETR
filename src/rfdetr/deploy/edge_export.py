@@ -55,28 +55,21 @@ def build_edge_model(kind: str, checkpoint: str | Path, device: torch.device,
         raise ValueError(f"kind must be one of {_MODEL_KINDS}, got {kind!r}")
     if family not in _MODEL_FAMILIES:
         raise ValueError(f"family must be one of {_MODEL_FAMILIES}, got {family!r}")
-    from rfdetr.config import RFDETRMediumConfig, RFDETRNanoConfig
-    from rfdetr.main import populate_args
-    from rfdetr.models import build_model
     from rfdetr.models.backbone.encoder_pruning import (
         load_stage1_checkpoint,
         load_stage2_checkpoint,
     )
+    from rfdetr.models.detector_loading import build_detector, load_detector_weights
 
     resolved_family = "nano" if kind == "nano" else family
-    config_cls = RFDETRNanoConfig if resolved_family == "nano" else RFDETRMediumConfig
     base = Path(base_checkpoint) if base_checkpoint is not None else Path(checkpoint)
     no_base = kind in {"stage1", "stage2"} and base_checkpoint is None
-    args = populate_args(**config_cls(
-        pretrain_weights=None if no_base else str(base), device=device.type
-    ).model_dump())
-    result = build_model(args)
-    model = result[0] if isinstance(result, tuple) else result
+    model, args = build_detector(f"rfdetr_{resolved_family}", base, device)
 
-    if not no_base:
-        state = torch.load(base, map_location="cpu", weights_only=False)
-        state = state["model"] if isinstance(state, dict) and "model" in state else state
-        incompatible = model.load_state_dict(state, strict=False)
+    if no_base:
+        args.pretrain_weights = None
+    else:
+        incompatible = load_detector_weights(model, base)
         if incompatible.missing_keys or incompatible.unexpected_keys:
             raise RuntimeError(
                 "Base checkpoint is incompatible with the built model: "

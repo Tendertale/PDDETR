@@ -55,8 +55,15 @@ from rfdetr.util.wandb_logger import (
     get_active_wandb_logger,
     validate_wandb_config,
 )
-from run_encoder_stage1 import (
+from rfdetr.models.detector_loading import (
     SUPPORTED_MODEL_FAMILIES,
+    load_dense_detector,
+    load_source_detector,
+    pruning_model_family,
+    source_detector_config,
+    validate_supported_resolution,
+)
+from run_encoder_stage1 import (
     StageFiles,
     _coco_dataset,
     _collate_batch,
@@ -68,13 +75,9 @@ from run_encoder_stage1 import (
     _feature_capture,
     _feature_loss,
     _features,
-    _load_dense_model,
-    _load_source,
     _max_output_diffs,
-    _model_family,
     _move_target,
     _require,
-    _source_config,
     _sync,
     _validate_optional_decoder_layers,
     _validate_recovery_extras,
@@ -85,7 +88,6 @@ from run_encoder_stage1 import (
     evaluate_before,
     evaluate_epochs,
     read_json,
-    validate_supported_resolution,
 )
 from run_encoder_pruning_probe import dataset as evaluation_dataset
 from run_encoder_pruning_probe import report, write_json
@@ -369,7 +371,7 @@ def _stage1_ref(config: Mapping[str, Any]) -> str:
 def _load_stage1_start(config: Mapping[str, Any], device: torch.device):
     """Load the Stage 1 recovered dense checkpoint and read its remaining budget."""
     if config.get("pipeline_version") == 2 and config["stage1_checkpoint"] == "source":
-        model, backbone, args, _info = _load_source(config, device)
+        model, backbone, args, _info = load_source_detector(config, device)
         mlp_widths = [int(layer.mlp.fc1.out_features) for layer in backbone.encoder.layer]
         p0 = count_encoder_parameters(backbone)
         cap_ratio = (config.get("budget") or {}).get("param_reduction_cap")
@@ -377,8 +379,8 @@ def _load_stage1_start(config: Mapping[str, Any], device: torch.device):
         payload = {
             "stage": "source",
             "source_checkpoint_path": str(Path(config["model_checkpoint"]).resolve()),
-            "source_model_family": _model_family(config),
-            "source_model_config": _source_config(config, device),
+            "source_model_family": pruning_model_family(config),
+            "source_model_config": source_detector_config(config, device),
             "dense_plan": {str(i): {"mlp": list(range(w))} for i, w in enumerate(mlp_widths)},
             "per_layer_original_width": mlp_widths,
             "per_layer_dense_width": mlp_widths,
@@ -388,7 +390,7 @@ def _load_stage1_start(config: Mapping[str, Any], device: torch.device):
     path = Path(config["stage1_checkpoint"])
     if not path.is_file():
         raise FileNotFoundError(f"Stage 1 checkpoint does not exist: {path}")
-    model, backbone, args, payload = _load_dense_model(
+    model, backbone, args, payload = load_dense_detector(
         config, path, device, loader=load_stage1_checkpoint)
     if payload.get("B_remaining") is None:
         raise ValueError("Stage 1 checkpoint does not record B_remaining")
@@ -773,7 +775,7 @@ def calibrate(config: Mapping[str, Any]) -> Path:
     if str(config["calibration"]["student_mode"]) == "train":
         raise ValueError("calibration.student_mode=train is not supported (dropout corrupts scores)")
     student.eval()
-    teacher, teacher_backbone, _targs, _tinfo = _load_source(config, device)
+    teacher, teacher_backbone, _targs, _tinfo = load_source_detector(config, device)
     for parameter in teacher.parameters():
         parameter.requires_grad_(False)
     teacher.eval()
@@ -1436,7 +1438,7 @@ def densify(config: Mapping[str, Any], device: torch.device | None = None) -> Pa
     metadata.pop("recovery_optimizer_steps", None)
     metadata.update({
         "stage": "stage2_dense_unrecovered",
-        "source_model_family": _model_family(config),
+        "source_model_family": pruning_model_family(config),
         "stage1_dense_plan": {str(k): v for k, v in stage1_plan.items()},
         "stage1_checkpoint_path": _stage1_ref(config),
         "stage1_recovery_epochs_completed": start_payload.get("recovery_epochs_completed"),
@@ -1476,7 +1478,7 @@ def densify(config: Mapping[str, Any], device: torch.device | None = None) -> Pa
         else:
             summary[key] = value
     write_json(output / "stage2_dense_summary.json", summary)
-    reloaded_source, _rbb, _rargs, _rinfo = _load_source(config, device)
+    reloaded_source, _rbb, _rargs, _rinfo = load_source_detector(config, device)
     reloaded, _reloaded_payload = load_stage2_checkpoint(
         str(checkpoint_path), reloaded_source, device)
     reloaded_bb = reloaded.backbone[0].encoder.encoder
