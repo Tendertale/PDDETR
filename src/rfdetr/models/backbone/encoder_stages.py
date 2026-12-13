@@ -124,10 +124,12 @@ def _lut_context(config: Mapping[str, Any], device: torch.device, batch: int,
         "device": rt["device"], "device_name": device_name(device),
         "input_shape": [int(batch), 3, res, res], "batch_size": int(batch),
         "precision": rt["precision"], "allow_tf32": rt["allow_tf32"],
-        "cudnn_benchmark": rt["cudnn_benchmark"], "scope": "encoder_forward", "statistic": "mean",
+        "cudnn_benchmark": rt["cudnn_benchmark"],
+        "execution": str(config.get("latency_context", {}).get("execution", "eager")),
+        "scope": "encoder_forward", "statistic": "mean",
     }
     if mlp_widths is not None:
-        ctx["mlp_widths"] = [int(w) for w in mlp_widths]
+        ctx["structure_fingerprint"] = ",".join(str(int(w)) for w in mlp_widths)
     return ctx
 
 
