@@ -12,6 +12,7 @@ import argparse
 import copy
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -253,9 +254,13 @@ class EncoderPipeline:
 
         lat = read_json(self.root / "latency_final" / "latency_report.json")
         ratios = lat.get("ratios_vs_source", {})
+        tag = time.strftime("%m%d")
+        s2_comp = bool((self.cfg.get("stage2_densify") or {}).get("o_proj_ls", {}).get("enabled"))
+        s2_pre_key = f"qkv_svd_ridge_{tag}" if s2_comp else f"qkv_raw_{tag}"
         ap_of = lambda p: ({"AP": d["candidate_result"]["metrics"]["AP"], "ap_drop_pp": d["ap_drop_pp"]}
                            if p.is_file() and (d := read_json(p)) else None)
         write_json(self.root / "pipeline_report.json", {
+            "run_date": tag,
             "smoke": self.smoke,
             "target_latency_ratio": float(self.cfg["budget"]["target_latency_ratio"]),
             "device_name": lat["device_name"],
@@ -263,11 +268,11 @@ class EncoderPipeline:
             "latency_ratios_vs_source": ratios,
             "structure": {"source": src, "stage1": s1_s, "stage2": s2_s},
             "ap": {
-                "X1_stage1_dense": ap_of(self.stage1 / STAGE1_FILES.ap_before),
-                "stage1_ridge": ap_of(self.stage1 / "ap_ridge.json"),
-                "X2_stage1_recovered": ap_of(self.stage1 / STAGE1_FILES.ap_after),
-                "X3_stage2_dense": ap_of(self.stage2 / STAGE2_FILES.ap_before),
-                "X4_stage2_recovered": ap_of(self.stage2 / STAGE2_FILES.ap_after),
+                f"mlp_raw_{tag}": ap_of(self.stage1 / STAGE1_FILES.ap_before),
+                f"mlp_ridge_{tag}": ap_of(self.stage1 / "ap_ridge.json"),
+                f"mlp_recovered_{tag}": ap_of(self.stage1 / STAGE1_FILES.ap_after),
+                s2_pre_key: ap_of(self.stage2 / STAGE2_FILES.ap_before),
+                f"qkv_recovered_{tag}": ap_of(self.stage2 / STAGE2_FILES.ap_after),
             },
         })
 
