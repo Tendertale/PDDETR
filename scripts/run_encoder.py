@@ -60,11 +60,11 @@ def _smoke_override(cfg: dict[str, Any]) -> dict[str, Any]:
     for key in ("lut_profile_mlp", "lut_profile_attention"):
         cfg[key].update(rounds=1, warmup_per_point=1, measurements_per_point=2)
     cfg["stage1_training"]["max_optimizer_steps"] = 20
-    cfg["stage1_pruning"].update(score_window_steps=10, max_prune_rounds=1)
-    cfg["stage1_compensation"].update(calib_images=8, holdout_images=4, batch_size=2)
-    cfg["stage2_calibration"].update(images=8, stability_check=False, batch_size_activations=4)
+    cfg["pruning"].update(score_window_steps=10, max_prune_rounds=1)
+    cfg["compensation"].update(calib_images=8, holdout_images=4, batch_size=2)
+    cfg["calibration"].update(images=8, stability_check=False, batch_size_activations=4)
     cfg["stage2_densify"]["o_proj_ls"].update(calib_images=8, holdout_images=4, batch_size=2)
-    cfg["latency_measure"].update(warmup=1, rounds=1, measurements=2, image_count=2)
+    cfg["latency"].update(warmup=1, rounds=1, measurements=2, image_count=2)
     return cfg
 
 
@@ -110,10 +110,10 @@ class EncoderPipeline:
             "training_data": c["training_data"],
             "teacher": c["teacher"],
             "stage1_training": c["stage1_training"],
-            "pruning": c["stage1_pruning"],
-            "densify": c["stage1_densify"],
-            "compensation": c["stage1_compensation"],
-            "recovery": c["stage1_recovery"],
+            "pruning": c["pruning"],
+            "densify": c["densify"],
+            "compensation": c["compensation"],
+            "recovery": c["recovery"],
             "evaluation": c["evaluation"],
         }
 
@@ -139,11 +139,11 @@ class EncoderPipeline:
             "lut_profile_attention": c["lut_profile_attention"],
             "training_data": c["training_data"],
             "teacher": c["teacher"],
-            "calibration": c["stage2_calibration"],
-            "scoring": c["stage2_scoring"],
+            "calibration": c["calibration"],
+            "scoring": c["scoring"],
             "allocation": alloc,
             "densify": c["stage2_densify"],
-            "recovery": c["stage2_recovery"],
+            "recovery": c["recovery"],
             "evaluation": c["evaluation"],
         }
 
@@ -154,7 +154,7 @@ class EncoderPipeline:
         return path
 
     def _measure_latency(self, out_dir: Path, models: list[dict[str, Any]]) -> None:
-        lat = dict(self.cfg["latency_measure"])
+        lat = dict(self.cfg["latency"])
         lat.update(batch_sizes=self.batches, models=models)
         path = self._write_cfg(out_dir.name, {
             "model_checkpoint": self.cfg["model_checkpoint"], "coco_root": self.cfg["coco_root"],
