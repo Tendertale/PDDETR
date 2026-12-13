@@ -8,6 +8,7 @@ threads. Writes predictions.json + ap.json into --out.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import subprocess
 import sys
@@ -75,7 +76,7 @@ def coco_eval(coco_root: Path, predictions_path: Path,
     dt = gt.loadRes(str(predictions_path))
     ev = COCOeval(gt, dt, "bbox")
     ev.params.maxDets = [1, 10, 100]
-    if image_ids:
+    if image_ids is not None:
         ev.params.imgIds = [int(i) for i in image_ids]
     ev.evaluate()
     ev.accumulate()
@@ -104,6 +105,8 @@ def main() -> None:
     parser.add_argument("--image-ids", type=Path, default=None,
                         help="JSON list of image ids to evaluate (subset)")
     parser.add_argument("--out", type=Path, default=None)
+    parser.add_argument("--require-full-val2017", action="store_true",
+                        help="fail before inference unless all 5,000 val2017 IDs are selected")
     args = parser.parse_args()
 
     if args.command == "__worker__":
@@ -122,18 +125,31 @@ def main() -> None:
     if res is None or num_select is None:
         parser.error("need --res/--num-select or --meta")
 
-    args.out.mkdir(parents=True, exist_ok=True)
+    if args.workers < 1 or args.threads < 1 or (args.limit is not None and args.limit < 1):
+        parser.error("workers, threads and limit must be positive")
     entries = _load_val_entries(args.coco_root)
-    ids = [e["id"] for e in entries]
+    all_ids = [e["id"] for e in entries]
+    if len(all_ids) != len(set(all_ids)):
+        parser.error("annotation file contains duplicate image IDs")
+    ids = all_ids
     if args.image_ids:
         wanted = [int(i) for i in json.loads(args.image_ids.read_text())]
-        ids = [i for i in ids if i in set(wanted)]
-        missing = set(wanted) - set(ids)
+        if len(wanted) != len(set(wanted)):
+            parser.error("requested image IDs contain duplicates")
+        wanted_set = set(wanted)
+        missing = wanted_set - set(all_ids)
         if missing:
-            raise SystemExit(f"{len(missing)} requested image ids not in val2017")
-    if args.limit:
-        ids = ids[: args.limit]
+            parser.error(f"{len(missing)} requested image ids not in val2017")
+        ids = [i for i in all_ids if i in wanted_set]
+    if args.limit is not None:
+        ids = ids[:args.limit]
+    if not ids:
+        parser.error("no images selected")
+    full_val2017 = len(all_ids) == len(ids) == 5000 and set(ids) == set(all_ids)
+    if not full_val2017 and (args.require_full_val2017 or (args.limit is None and args.image_ids is None)):
+        parser.error(f"full COCO val2017 requires all 5,000 unique annotation IDs (selected {len(ids)})")
 
+    args.out.mkdir(parents=True, exist_ok=True)
     shards = [ids[i:: args.workers] for i in range(args.workers)]
     shards = [s for s in shards if s]
     tmp = Path(tempfile.mkdtemp(prefix="eval_edge_", dir=str(args.out)))
@@ -175,12 +191,14 @@ def main() -> None:
         out.write("]")
     print(f"[eval] predictions -> {predictions}", flush=True)
 
-    metrics = coco_eval(args.coco_root, predictions,
-                        image_ids=ids if args.image_ids else None)
+    metrics = coco_eval(args.coco_root, predictions, image_ids=ids)
     metrics["model"] = str(args.onnx)
     metrics["decoder"] = args.decoder
     metrics["res"] = res
     metrics["images"] = len(ids)
+    metrics["full_val2017"] = full_val2017
+    metrics["datasets"] = edge_runtime.coco_ap_dataset(len(ids), full_val2017)
+    metrics["image_ids_sha256"] = hashlib.sha256(",".join(map(str, ids)).encode()).hexdigest()
     if meta:
         if "model_family" in meta:
             metrics["model_family"] = str(meta["model_family"])

@@ -100,24 +100,24 @@ def prune_encoder(root: nn.Module, plan: Mapping[int, Mapping[str, object]]) -> 
         prepared.append((layer_idx, heads, qk, value, mlp_keep))
 
     ledger = []
+    before = count_encoder_parameters(root)
     for layer_idx, heads, qk, value, mlp_keep in prepared:
         layer = layers[layer_idx]
         group = layer.attention
         attn = group.attention
-        before = count_encoder_parameters(root)
         old_heads = attn.num_attention_heads
         old_qk = attn.qk_head_size
         old_v = attn.value_head_size
         old_mlp = layer.mlp.fc1.out_features if hasattr(layer.mlp, "fc1") else None
-        qk_rows = _flat(heads, qk, old_qk, attn.query.weight.device)
-        v_rows = _flat(heads, value, old_v, attn.value.weight.device)
 
         qk_changed = len(heads) != old_heads or len(qk[0]) != old_qk
         v_changed = len(heads) != old_heads or len(value[0]) != old_v
         if qk_changed:
+            qk_rows = _flat(heads, qk, old_qk, attn.query.weight.device)
             attn.query = prune_linear_layer(attn.query, qk_rows)
             attn.key = prune_linear_layer(attn.key, qk_rows)
         if v_changed:
+            v_rows = _flat(heads, value, old_v, attn.value.weight.device)
             attn.value = prune_linear_layer(attn.value, v_rows)
             group.output.dense = prune_linear_layer(group.output.dense, v_rows, dim=1)
         attn.num_attention_heads = len(heads)
@@ -157,6 +157,7 @@ def prune_encoder(root: nn.Module, plan: Mapping[int, Mapping[str, object]]) -> 
                 "mlp_hidden": layer.mlp.fc1.out_features if hasattr(layer.mlp, "fc1") else 0,
             }
         )
+        before = after
     return ledger
 
 

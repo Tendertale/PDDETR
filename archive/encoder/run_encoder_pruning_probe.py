@@ -10,7 +10,6 @@ from __future__ import annotations
 import argparse
 import copy
 import csv
-import json
 import platform
 import random
 import statistics
@@ -20,9 +19,10 @@ import traceback
 from collections.abc import Iterable
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
+
 import torch
 
-from rfdetr.datasets.coco import CocoDetection, make_coco_transforms
 from rfdetr.models import build_criterion_and_postprocessors
 from rfdetr.models.backbone.encoder_pruning import (
     count_encoder_parameters,
@@ -39,47 +39,7 @@ from rfdetr.models.backbone.encoder_scores import (
 )
 from rfdetr.models.backbone.encoder_motivation import percentile, summarize_outputs
 from rfdetr.models.detector_loading import load_detector
-
-
-def write_json(path: Path, payload: object) -> None:
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-    temporary.replace(path)
-
-
-def report(output: Path, phase: str, **data: object) -> None:
-    payload = {"phase": phase, "time": time.strftime("%Y-%m-%d %H:%M:%S"), **data}
-    write_json(output / "status.json", payload)
-    print(json.dumps(payload, ensure_ascii=False), flush=True)
-
-
-def dataset(root: Path, split: str, resolution: int) -> CocoDetection:
-    return CocoDetection(
-        root / f"{split}2017",
-        root / "annotations" / f"instances_{split}2017.json",
-        transforms=make_coco_transforms("val_speed", resolution),
-    )
-
-
-def images(data: CocoDetection, count: int):
-    for index in range(min(count, len(data))):
-        image, target = data[index]
-        yield int(target["image_id"]), image, target
-
-
-def images_by_ids(data: CocoDetection, image_ids: list[int]):
-    if len(image_ids) != len(set(image_ids)) or not image_ids:
-        raise ValueError("Image ID list must be nonempty and unique")
-    lookup = {int(image_id): index for index, image_id in enumerate(data.ids)}
-    missing = [image_id for image_id in image_ids if image_id not in lookup]
-    if missing:
-        raise ValueError(f"Image IDs missing from dataset: {missing[:8]}")
-    for image_id in image_ids:
-        image, target = data[lookup[image_id]]
-        actual_id = int(target["image_id"])
-        if actual_id != image_id:
-            raise ValueError(f"Dataset ID mapping changed for image {image_id}")
-        yield image_id, image, target
+from rfdetr.util.encoder_experiments import dataset, images, images_by_ids, report, write_json
 
 
 @torch.no_grad()

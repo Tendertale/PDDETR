@@ -23,13 +23,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 # Allow a direct terminal invocation without an editable installation.
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
 import torch
 
-from rfdetr.datasets.coco_eval import CocoEvaluator
 from rfdetr.models import build_criterion_and_postprocessors
-from rfdetr.util.misc import nested_tensor_from_tensor_list
 from rfdetr.models.backbone.encoder_motivation import (
     MAX_CANDIDATES, PARAMETER_TOLERANCE, SCORING_PROTOCOL,
     finite_budget_search, plan_from_width_counts,
@@ -39,9 +37,10 @@ from rfdetr.models.backbone.encoder_motivation import (
 from rfdetr.models.backbone.encoder_pruning import (
     count_encoder_parameters, encoder_macs, plan_from_ledger, prune_encoder,
 )
+from rfdetr.models.detector_loading import load_detector
+from rfdetr.util.encoder_experiments import dataset, images, images_by_ids, measure_ap, report, write_json
 from run_encoder_pruning_probe import (
-    attention_scores, dataset, feature_metrics, gradient_scores, images, images_by_ids,
-    load_detector, make_plan, paired_latency, report, write_json,
+    attention_scores, feature_metrics, gradient_scores, make_plan, paired_latency,
 )
 
 
@@ -751,55 +750,6 @@ def load_variant(source_run, candidate_id, device, checkpoint_path=None):
             raise ValueError("Checkpoint candidate/source/scoring/structure identity differs")
         backbone.load_state_dict(checkpoint["state_dict"], strict=True)
     return model, backbone, args, info, payload
-
-
-def _iter_eval_chunks(selected, batch_size: int):
-    chunk = []
-    for item in selected:
-        chunk.append(item)
-        if len(chunk) == batch_size:
-            yield chunk
-            chunk = []
-    if chunk:
-        yield chunk
-
-
-@torch.no_grad()
-def measure_ap(model, args, data, count, device, output, label, image_ids=None,
-               batch_size: int = 16, on_image=None):
-    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
-        raise ValueError(f"measure_ap requires a positive integer batch_size, got {batch_size}")
-    model.eval()
-    _, postprocessors = build_criterion_and_postprocessors(args)
-    evaluator = CocoEvaluator(data.coco, ("bbox",), max_dets=100)
-    ids = []
-    with (output / f"{label}_predictions.jsonl").open("w", encoding="utf-8") as stream:
-        selected = images(data, count) if image_ids is None else images_by_ids(data, image_ids)
-        for chunk in _iter_eval_chunks(selected, batch_size):
-            tensors = [item[1] for item in chunk]
-            if all(t.shape == tensors[0].shape for t in tensors[1:]):
-                batch_inputs = torch.stack(tensors, dim=0).to(device)
-            else:
-                batch_inputs = nested_tensor_from_tensor_list(tensors).to(device)
-            orig_sizes = torch.stack([item[2]["orig_size"] for item in chunk], dim=0).to(device)
-            predictions = model(batch_inputs)
-            results = postprocessors(predictions, orig_sizes)
-            for (image_id, _, _), raw_result in zip(chunk, results):
-                result = {key: value.detach().cpu() for key, value in raw_result.items()}
-                for row in evaluator.prepare_for_coco_detection({image_id: result}):
-                    stream.write(json.dumps(row) + "\n")
-                evaluator.update({image_id: result})
-                ids.append(image_id)
-                if on_image is not None:
-                    on_image(len(ids))
-    evaluator.synchronize_between_processes()
-    evaluator.accumulate()
-    evaluator.summarize()
-    stats = evaluator.coco_eval["bbox"].stats
-    indices = {"AP": 0, "AP50": 1, "AP75": 2, "APS": 3, "APM": 4, "APL": 5, "AR100": 8}
-    return {"metrics": {name: float(stats[index]) * 100 if stats[index] >= 0 else None for name, index in indices.items()},
-            "image_ids": ids, "sample_count": len(ids), "scale": "0-100", "max_dets": 100,
-            "split": "val2017", "full_coco_val2017": len(ids) == len(data) == 5000}
 
 
 def ap(cli):

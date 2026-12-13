@@ -24,15 +24,15 @@ from rfdetr.models.backbone.encoder_pruning import (
     load_stage1_checkpoint,
     load_stage2_checkpoint,
 )
-from run_encoder_stage1 import (
-    _coco_dataset,
-    _configure_runtime,
-    _device_name,
-    _load_source,
-    _require,
-    _sync,
+from rfdetr.util.encoder_experiments import write_json
+from rfdetr.models.backbone.encoder_recovery import (
+    coco_dataset as _coco_dataset,
+    configure_runtime as _configure_runtime,
+    device_name as _device_name,
+    load_source as _load_source,
+    require as _require,
+    sync as _sync,
 )
-from run_encoder_pruning_probe import write_json
 
 
 def _validate_latency_config(config: Mapping[str, Any]) -> None:

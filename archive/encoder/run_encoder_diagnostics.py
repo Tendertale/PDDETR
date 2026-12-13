@@ -1,7 +1,7 @@
 """Encoder Stage 1 diagnostics entry point (D1-D6).
 
 Usage mirrors run_encoder_stage1.py:
-    python scripts/run_encoder_diagnostics.py <action> --config <json>
+    python archive/encoder/run_encoder_diagnostics.py <action> --config <json>
 or only --config, taking the action from the config's "action" field.
 """
 
@@ -21,15 +21,14 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any, Callable
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import torch
 import torch.profiler
 
-from rfdetr.datasets.coco_eval import CocoEvaluator
-from rfdetr.models import build_criterion_and_postprocessors
 from rfdetr.models.backbone.encoder_diagnostics import (
     TAP_SEGMENTS,
     accumulate_mlp_stats,
@@ -53,6 +52,7 @@ from rfdetr.models.backbone.encoder_pruning import (
     save_stage1_checkpoint,
     validate_stage1_dense_structure,
 )
+from rfdetr.util.encoder_experiments import dataset, images_by_ids, measure_ap, report, write_json
 from run_encoder_stage1 import (
     _configure_runtime,
     _features,
@@ -63,8 +63,7 @@ from run_encoder_stage1 import (
     read_json,
     write_record,
 )
-from run_encoder_motivation import measure_ap, read_id_list
-from run_encoder_pruning_probe import dataset, images_by_ids, report, write_json
+from run_encoder_motivation import read_id_list
 
 
 ACTIONS = {"prepare-ids", "profile-ops", "measure-outputs", "layer-swap",
@@ -599,25 +598,6 @@ def action_measure_outputs(config: Mapping[str, Any], out: Path, device: torch.d
 # ------------------------------------------------------------------ D3/D4/D5 shared
 
 
-@torch.no_grad()
-def _measure_ap(model, args, data, count: int, device, output: Path, label: str,
-                image_ids: Sequence[int] | None, progress: DiagProgress,
-                variant: int, variants: int, total: int, batch_size: int = 16) -> dict[str, Any]:
-    """measure_ap equivalent with per-image terminal progress lines."""
-    return measure_ap(
-        model,
-        args,
-        data,
-        count,
-        device,
-        output,
-        label.replace(":", "_"),
-        image_ids=list(image_ids) if image_ids is not None else None,
-        batch_size=batch_size,
-        on_image=lambda index: progress.image(variant, variants, index, total, extra=f"ap:{label}"),
-    )
-
-
 def _tap_eval(student, student_bb, teacher, teacher_bb, val_data, val_ids, device,
               batch_size: int, model_id: str, progress: DiagProgress,
               variant: int, variants: int) -> dict[str, Any]:
@@ -662,9 +642,11 @@ def _variant_eval_and_row(out: Path, config: Mapping[str, Any], model, args, tea
                           progress: DiagProgress, variant: int, variants: int,
                           base: Mapping[str, Any]) -> dict[str, Any]:
     progress.phase(f"{label}: full val2017 AP")
-    ap = _measure_ap(model, args, val_data, len(val_data), device, out, label,
-                     None, progress, variant, variants, len(val_data),
-                     batch_size=int(config["outputs"]["batch_size"]))
+    ap = measure_ap(
+        model, args, val_data, len(val_data), device, out, label.replace(":", "_"),
+        batch_size=int(config["outputs"]["batch_size"]),
+        on_image=lambda index: progress.image(variant, variants, index, len(val_data), extra=f"ap:{label}"),
+    )
     progress.phase(f"{label}: tap metrics on {len(val_ids)} val images")
     taps = _tap_eval(model, _backbone(model), teacher, teacher_bb, val_data, val_ids,
                      device, int(config["outputs"]["batch_size"]), label, progress,

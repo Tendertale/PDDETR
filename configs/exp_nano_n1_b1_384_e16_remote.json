@@ -76,11 +76,6 @@
     "min_v_width": 32,
     "couple_qk_v": true,
     "external_lut": true,
-    "latency_gate": {
-      "enabled": true,
-      "warmup": 5,
-      "measurements": 20
-    },
     "budget_source": "direct_target",
     "plan_choice": "latency_constrained"
   },

@@ -17,15 +17,15 @@ def _weighted_gradient(parameter: nn.Parameter) -> torch.Tensor:
     return parameter.detach() * parameter.grad.detach()
 
 
+def _row_terms(linear: nn.Linear) -> torch.Tensor:
+    term = _weighted_gradient(linear.weight).sum(dim=1)
+    if linear.bias is not None:
+        term = term + _weighted_gradient(linear.bias)
+    return term
+
+
 def nvit_mlp_channel_scores(layer: nn.Module) -> torch.Tensor:
-    """Return the NViT-style squared weight-gradient score for each MLP channel."""
-    mlp = layer.mlp
-    if not (hasattr(mlp, "fc1") and hasattr(mlp, "fc2")):
-        raise ValueError(f"MLP scoring requires fc1/fc2, found {type(mlp).__name__}")
-    score = _weighted_gradient(mlp.fc1.weight).sum(dim=1)
-    if mlp.fc1.bias is not None:
-        score = score + _weighted_gradient(mlp.fc1.bias)
-    return score.square().detach()
+    return _row_terms(layer.mlp.fc1).square()
 
 
 def nvit_style_group_scores(layer: nn.Module) -> dict[str, torch.Tensor]:
@@ -41,10 +41,7 @@ def nvit_style_group_scores(layer: nn.Module) -> dict[str, torch.Tensor]:
     value = attention.value_head_size
 
     def rows(linear: nn.Linear, width: int) -> torch.Tensor:
-        score = _weighted_gradient(linear.weight).sum(dim=1)
-        if linear.bias is not None:
-            score = score + _weighted_gradient(linear.bias)
-        return score.reshape(heads, width)
+        return _row_terms(linear).reshape(heads, width)
 
     q_g = rows(attention.query, qk)
     k_g = rows(attention.key, qk)
@@ -58,7 +55,15 @@ def nvit_style_group_scores(layer: nn.Module) -> dict[str, torch.Tensor]:
     mlp = layer.mlp
     if hasattr(mlp, "fc1") and hasattr(mlp, "fc2"):
         result["mlp"] = nvit_mlp_channel_scores(layer)
-    return {name: score.detach() for name, score in result.items()}
+    return result
+
+
+def _qk_inputs(query, key):
+    if query.shape != key.shape or query.ndim != 4 or any(size == 0 for size in query.shape):
+        raise ValueError("Q/K activations must have the same [sequences, heads, tokens, width] shape")
+    if not torch.isfinite(query).all() or not torch.isfinite(key).all():
+        raise ValueError("Q/K activations contain non-finite values")
+    return query.detach().float(), key.detach().float()
 
 
 def snp_qk_scores(query: torch.Tensor, key: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -70,12 +75,7 @@ def snp_qk_scores(query: torch.Tensor, key: torch.Tensor) -> tuple[torch.Tensor,
     approximation separately. Returns mean retention score [heads, qk_width]
     and the numerical effective rank for each [sequences, heads] matrix.
     """
-    if query.shape != key.shape or query.ndim != 4 or any(size == 0 for size in query.shape):
-        raise ValueError("Q/K activations must have the same [sequences, heads, tokens, width] shape")
-    if not torch.isfinite(query).all() or not torch.isfinite(key).all():
-        raise ValueError("Q/K activations contain non-finite values")
-    q = query.detach().float()
-    k = key.detach().float()
+    q, k = _qk_inputs(query, key)
     attention_scores = q @ k.transpose(-1, -2)
     u, singular, vh = torch.linalg.svd(attention_scores, full_matrices=False)
     left = u.transpose(-1, -2) @ q
@@ -231,14 +231,11 @@ def snp_qk_scores_layers(
     flattened_q, flattened_k, shapes = [], [], []
     groups: dict[int, list[int]] = {}
     for index, (query, key) in enumerate(zip(query_layers, key_layers)):
-        if query.shape != key.shape or query.ndim != 4 or any(size == 0 for size in query.shape):
-            raise ValueError("Q/K activations must have the same [sequences, heads, tokens, width] shape")
-        if not torch.isfinite(query).all() or not torch.isfinite(key).all():
-            raise ValueError("Q/K activations contain non-finite values")
+        query, key = _qk_inputs(query, key)
         sequences, heads, tokens, width = query.shape
         shapes.append((sequences, heads, width))
-        flattened_q.append(query.detach().float().reshape(sequences * heads, tokens, width))
-        flattened_k.append(key.detach().float().reshape(sequences * heads, tokens, width))
+        flattened_q.append(query.reshape(sequences * heads, tokens, width))
+        flattened_k.append(key.reshape(sequences * heads, tokens, width))
         # Windowed and global layers have different token counts, so matrices can only be
         # stacked inside a group that shares the token count.
         groups.setdefault(tokens, []).append(index)
@@ -327,18 +324,12 @@ def taylor_attention_unit_scores(layer: nn.Module) -> dict[str, torch.Tensor]:
     attn = attention.attention
     heads, qk, value = attn.num_attention_heads, attn.qk_head_size, attn.value_head_size
 
-    def row_terms(linear: nn.Linear) -> torch.Tensor:
-        term = _weighted_gradient(linear.weight).sum(dim=1)
-        if linear.bias is not None:
-            term = term + _weighted_gradient(linear.bias)
-        return term
-
     output_dense = attention.output.dense
     if output_dense.weight.shape[1] != heads * value:
         raise ValueError("Output projection columns must match heads*value_head_size")
     return {
-        "qk_q": row_terms(attn.query).reshape(heads, qk).detach(),
-        "qk_k": row_terms(attn.key).reshape(heads, qk).detach(),
-        "v_v": row_terms(attn.value).reshape(heads, value).detach(),
+        "qk_q": _row_terms(attn.query).reshape(heads, qk).detach(),
+        "qk_k": _row_terms(attn.key).reshape(heads, qk).detach(),
+        "v_v": _row_terms(attn.value).reshape(heads, value).detach(),
         "v_o": _weighted_gradient(output_dense.weight).sum(dim=0).reshape(heads, value).detach(),
     }

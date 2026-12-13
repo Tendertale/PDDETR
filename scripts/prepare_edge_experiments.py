@@ -68,6 +68,8 @@ def _quant_cmd(exp: dict, model_spec: dict, src_dir: Path, exp_dir: Path,
         cmd.extend(["--act-type", str(exp["act_type"])])
     if exp.get("groups"):
         cmd.extend(["--groups", str(exp["groups"])])
+    for expected in exp.get("expect_op_counts", []):
+        cmd.extend(["--expect-op-count", expected])
     if variant != "int8_dynamic":
         cmd.extend(["--coco-root", str(coco_root),
                     "--res", str(int(model_spec["resolution"]))])
@@ -93,6 +95,8 @@ def _eval_cmd(model_spec: dict, exp_dir: Path, coco_root: str, num_select: int,
         cmd.extend(["--image-ids", str(eval_image_ids)])
     if eval_limit is not None:
         cmd.extend(["--limit", str(int(eval_limit))])
+    if eval_limit is None and eval_image_ids is None:
+        cmd.append("--require-full-val2017")
     if eval_spinning:
         cmd.append("--spinning")
     return cmd
@@ -136,6 +140,9 @@ def main() -> None:
         if exp.get("quantize_from"):
             src_dir = out_dir / exp["quantize_from"]
             if args.skip_existing and onnx_path.exists():
+                if exp.get("expect_op_counts"):
+                    check_cmd = _quant_cmd(exp, model_spec, src_dir, exp_dir, coco_root)
+                    _run_cmd([*check_cmd, "--check", str(onnx_path)], args.dry_run)
                 print(f"[skip] {name} quantize (exists: {onnx_path})", flush=True)
             else:
                 if not args.dry_run:
@@ -146,15 +153,21 @@ def main() -> None:
                 _run_cmd(_quant_cmd(exp, model_spec, src_dir, exp_dir, coco_root),
                          args.dry_run)
         else:
-            if args.skip_existing and onnx_path.exists():
-                print(f"[skip] {name} export (exists: {onnx_path})", flush=True)
+            consistency_path = exp_dir / "consistency.json"
+            consistency = json.loads(consistency_path.read_text()) if consistency_path.is_file() else {}
+            if (args.skip_existing and onnx_path.exists() and consistency.get("passed") is True
+                    and consistency.get("finite") is True and (exp_dir / "model_meta.json").is_file()):
+                print(f"[skip] {name} export (verified: {onnx_path})", flush=True)
             else:
                 _run_cmd(_export_cmd(exp, model_spec, exp_dir, coco_root),
                          args.dry_run)
 
         if not args.skip_eval:
             ap_path = exp_dir / "ap.json"
-            if args.skip_existing and ap_path.exists():
+            diagnostic = args.eval_limit is not None or args.eval_image_ids is not None
+            prior_ap = json.loads(ap_path.read_text()) if ap_path.is_file() else {}
+            eligible_ap = diagnostic or (prior_ap.get("images") == 5000 and prior_ap.get("full_val2017") is True)
+            if args.skip_existing and ap_path.is_file() and eligible_ap:
                 print(f"[skip] {name} eval (exists: {ap_path})", flush=True)
             else:
                 _run_cmd(_eval_cmd(

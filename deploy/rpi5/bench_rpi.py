@@ -41,19 +41,29 @@ cv2.setNumThreads(1)
 
 import edge_runtime
 
-try:
-    _INITIAL_AFFINITY = sorted(os.sched_getaffinity(0))
-except (AttributeError, OSError):
-    _INITIAL_AFFINITY = None
+_INITIAL_AFFINITY = edge_runtime.read_affinity()
 
 
-def _resolve_thread_cores(threads: int, worker_cores):
-    """Pin ORT to ``worker_cores[:threads]`` while it fits; else reset to initial full mask."""
-    if worker_cores and int(threads) <= len(worker_cores):
-        return list(worker_cores[: int(threads)])
+def _resolve_thread_cores(threads: int, worker_cores, strict_affinity: bool):
+    """Pin ORT to the requested prefix when it fits, otherwise restore the initial mask."""
+    if worker_cores and threads <= len(worker_cores):
+        return list(worker_cores[:threads])
     if _INITIAL_AFFINITY is not None:
-        edge_runtime.pin_process(_INITIAL_AFFINITY)
+        edge_runtime.pin_process(_INITIAL_AFFINITY, strict=strict_affinity)
     return None
+
+
+def _worker_affinity(expected, strict_affinity: bool) -> dict:
+    masks = edge_runtime.process_affinities()
+    verified = strict_affinity and expected is not None and masks == [sorted(set(expected))]
+    if strict_affinity and expected is not None and not verified:
+        raise RuntimeError(f"requested worker cores {expected}, effective thread masks {masks}")
+    return {
+        "worker_cores_actual": sorted({core for mask in masks for core in mask}) if masks else None,
+        "worker_thread_affinities": masks,
+        "affinity_verified": verified,
+    }
+
 
 SCORE_THRESHOLD = 0.3
 IOU_THRESHOLD = 0.99
@@ -276,67 +286,83 @@ def _e2e_serial(session, paths, res, num_select, label, progress=None):
     return out
 
 
-PIPELINE_MODES = ("shared4", "shared4_nospin", "pinned31")
+DEFAULT_PIPELINE_MODES = ("shared4", "shared4_nospin", "pinned31")
+PINNED_CORES = {"pinned31": (3, 1), "pinned22": (2, 2)}
+PIPELINE_MODES = (*DEFAULT_PIPELINE_MODES, "pinned22")
+
+
+def _pinned_cores(mode, worker_cores, reader_core, strict_affinity: bool):
+    worker_count, reader_count = PINNED_CORES[mode]
+    available = _INITIAL_AFFINITY or []
+    eligible = sorted((set(available) & set(worker_cores or available)) - {reader_core})
+    workers = eligible[-worker_count:]
+    readers = [reader_core, *(core for core in available if core not in workers and core != reader_core)]
+    if reader_core in available and len(workers) == worker_count and len(readers) >= reader_count:
+        return workers, readers[:reader_count]
+    if strict_affinity:
+        raise RuntimeError(
+            f"{mode} requires {worker_count} worker and {reader_count} reader cores; "
+            f"available={available}, worker_cores={worker_cores}, reader_core={reader_core}"
+        )
+    return None, None
 
 
 def _e2e_pipelined(paths, res, num_select, onnx_path, mode, threads, reader_core,
-                   label, progress=None, worker_cores=None):
-    """mode: shared4 (ORT=threads, spinning, unpinned reader),
-    shared4_nospin (same, no spinning), pinned31 (reader pinned to
-    reader_core, main/ORT pinned to the rest or explicit worker_cores, no spinning)."""
-    if mode == "pinned31":
-        if worker_cores:
-            resolved_workers = sorted(int(c) for c in worker_cores if int(c) != int(reader_core))
-            if not resolved_workers:
-                resolved_workers = sorted(int(c) for c in worker_cores)
-        else:
-            try:
-                avail = sorted(os.sched_getaffinity(0))
-            except (AttributeError, OSError):
-                avail = list(range(max(4, int(threads) + 1)))
-            resolved_workers = [c for c in avail if c != int(reader_core)][:max(1, int(threads))]
-            if not resolved_workers:
-                resolved_workers = avail[:max(1, int(threads))]
-        edge_runtime.pin_process(resolved_workers)
-        ort_threads = max(1, min(int(threads), len(resolved_workers)))
+                   label, progress=None, worker_cores=None, extra_config=None, provider="cpu",
+                   strict_affinity: bool = True):
+    reader_cores = None
+    if mode in PINNED_CORES:
+        resolved_workers, reader_cores = _pinned_cores(mode, worker_cores, reader_core, strict_affinity)
+        ort_threads = PINNED_CORES[mode][0]
         spinning = False
-        prefetch_core = reader_core
     elif mode in ("shared4", "shared4_nospin"):
-        resolved_workers = sorted(int(c) for c in worker_cores) if worker_cores else None
-        if resolved_workers is None and _INITIAL_AFFINITY is not None:
-            edge_runtime.pin_process(_INITIAL_AFFINITY)
+        resolved_workers = sorted(set(worker_cores)) if worker_cores else None
         ort_threads = int(threads)
         spinning = mode == "shared4"
-        prefetch_core = None
     else:
         raise ValueError(f"unknown pipeline mode {mode}")
-    session = edge_runtime.make_session(
-        onnx_path, threads=ort_threads, spinning=spinning, worker_cores=resolved_workers)
-    fetcher = edge_runtime.Prefetcher(paths, res, maxsize=4,
-                                      reader_core=prefetch_core).start()
-    run, e2e = [], []
-    started_all = time.perf_counter()
-    count = 0
-    for _path, image_u8, orig_hw in fetcher:
-        t0 = time.perf_counter()
-        boxes, logits = edge_runtime.run_ortvalue(session, image_u8)
-        edge_runtime.postprocess(boxes, logits, orig_hw, num_select)
-        elapsed = (time.perf_counter() - t0) * 1000
-        run.append(elapsed)
-        e2e.append((time.perf_counter() - started_all) * 1000)
-        count += 1
-        if progress and (count % 10 == 0 or count == len(paths)):
-            progress(f"{label} {count}/{len(paths)}")
-    fetcher.join()
-    wall_ms = (time.perf_counter() - started_all) * 1000
+
+    try:
+        session = edge_runtime.make_session(
+            onnx_path, threads=ort_threads, spinning=spinning, worker_cores=resolved_workers,
+            extra_config=extra_config, provider=provider, strict_affinity=strict_affinity)
+        _worker_affinity(resolved_workers, strict_affinity)
+        fetcher = edge_runtime.Prefetcher(paths, res, maxsize=4, reader_core=reader_cores,
+                                          strict_affinity=strict_affinity).start()
+        run, e2e = [], []
+        started_all = time.perf_counter()
+        for count, (_path, image_u8, orig_hw) in enumerate(fetcher, 1):
+            t0 = time.perf_counter()
+            boxes, logits = edge_runtime.run_ortvalue(session, image_u8)
+            edge_runtime.postprocess(boxes, logits, orig_hw, num_select)
+            run.append((time.perf_counter() - t0) * 1000)
+            e2e.append((time.perf_counter() - started_all) * 1000)
+            if progress and (count % 10 == 0 or count == len(paths)):
+                progress(f"{label} {count}/{len(paths)}")
+        fetcher.join()
+        wall_ms = (time.perf_counter() - started_all) * 1000
+        affinity = _worker_affinity(resolved_workers, strict_affinity)
+        reader_cores_actual = fetcher.reader_cores_actual
+        if reader_cores is not None:
+            reader_verified = reader_cores_actual == sorted(reader_cores)
+            if strict_affinity and not reader_verified:
+                raise RuntimeError(f"requested reader cores {reader_cores}, effective cores {reader_cores_actual}")
+            affinity["affinity_verified"] = affinity["affinity_verified"] and reader_verified
+        del session
+    finally:
+        if _INITIAL_AFFINITY is not None:
+            edge_runtime.pin_process(_INITIAL_AFFINITY, strict=strict_affinity)
+
+    count = len(run)
     per_image = [e2e[i] - e2e[i - 1] for i in range(1, len(e2e))]
-    del session
-    if _INITIAL_AFFINITY is not None:
-        edge_runtime.pin_process(_INITIAL_AFFINITY)
     return {
         "images": count,
         "pipeline_mode": mode,
-        "reader_core": reader_core if mode == "pinned31" else None,
+        "reader_core": reader_core if reader_cores else None,
+        "reader_cores": reader_cores,
+        "reader_cores_actual": reader_cores_actual,
+        "worker_cores": resolved_workers,
+        **affinity,
         "ort_threads": ort_threads,
         "spinning": spinning,
         "wall_total_ms": wall_ms,
@@ -470,7 +496,7 @@ def _summarize_profile(prof_path: Path, total_runs: int) -> dict:
 def _profile_run(onnx_path: str, image_u8: np.ndarray, threads: int,
                  spinning: bool, worker_cores, warmup: int, iters: int,
                  out_dir: Path, name: str, extra_config: dict | None,
-                 provider: str, keep_trace: bool) -> dict:
+                 provider: str, keep_trace: bool, strict_affinity: bool) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
     opt_path = out_dir / f"opt_{name}_t{threads}.onnx"
     prof_prefix = out_dir / f"ortprof_{name}_t{threads}"
@@ -483,8 +509,10 @@ def _profile_run(onnx_path: str, image_u8: np.ndarray, threads: int,
         profile_prefix=prof_prefix,
         extra_config=extra_config,
         provider=provider,
+        strict_affinity=strict_affinity,
     )
     fwd = _forward_bench(session, image_u8, warmup, iters)
+    affinity = _worker_affinity(worker_cores, strict_affinity)
     prof_file = Path(session.end_profiling())
     del session
     gc.collect()
@@ -493,6 +521,7 @@ def _profile_run(onnx_path: str, image_u8: np.ndarray, threads: int,
         prof_file.unlink(missing_ok=True)
     else:
         summary["trace_file"] = str(prof_file)
+    summary.update(affinity)
     summary["threads"] = int(threads)
     summary["forward"] = fwd
     summary["optimized_onnx"] = str(opt_path)
@@ -512,6 +541,7 @@ def worker(job_path: Path, result_path: Path) -> None:
     threads = int(job["threads"])
     spinning = bool(job.get("spinning", False))
     worker_cores = job.get("worker_cores")
+    strict_affinity = not job.get("allow_unpinned", False)
     if worker_cores:
         worker_cores = [int(c) for c in worker_cores]
     extra_config = job.get("extra_config") or None
@@ -526,7 +556,7 @@ def worker(job_path: Path, result_path: Path) -> None:
     result = {"name": name, "precision": model.get("precision", "fp32"),
               "threads": threads, "spinning": spinning, "worker_cores": worker_cores,
               "extra_config": extra_config, "provider": provider,
-              "soc_before": _soc_status()}
+              "development_smoke": not strict_affinity, "soc_before": _soc_status()}
     for opt_key in ("group", "baseline", "nano_ref", "total_params", "encoder_params", "ap"):
         if model.get(opt_key) is not None:
             result[opt_key] = model[opt_key]
@@ -542,26 +572,27 @@ def worker(job_path: Path, result_path: Path) -> None:
         prof_dir = Path(job["profile_out"])
         keep_trace = bool(job.get("keep_trace", False))
         for t in profile_threads:
-            run_cores = _resolve_thread_cores(int(t), worker_cores)
+            run_cores = _resolve_thread_cores(int(t), worker_cores, strict_affinity)
             progress(f"profile t={t} cores={run_cores} start")
             result["profile"][str(t)] = _profile_run(
                 onnx_path, image_u8, int(t), spinning, run_cores,
-                warmup, iters, prof_dir, name, extra_config, provider, keep_trace)
+                warmup, iters, prof_dir, name, extra_config, provider, keep_trace, strict_affinity)
     elif sweep:
         refs = np.load(model["refs"]) if model.get("refs") else None
         image_u8 = (refs["inputs"][:1] if refs is not None
                     else np.random.randint(0, 256, (1, res, res, 3), dtype=np.uint8))
         result["sweep"] = {}
         for t in sweep:
-            run_cores = _resolve_thread_cores(int(t), worker_cores)
+            run_cores = _resolve_thread_cores(int(t), worker_cores, strict_affinity)
             session = edge_runtime.make_session(
                 onnx_path, threads=t, spinning=spinning, worker_cores=run_cores,
-                extra_config=extra_config, provider=provider)
+                extra_config=extra_config, provider=provider, strict_affinity=strict_affinity)
             progress(f"forward sweep t={t} spinning={spinning} cores={run_cores} start")
             bench_res = _forward_bench(
                 session, image_u8, max(5, warmup // 2), iters,
                 progress=lambda j, m, t=t: progress(f"forward t={t} iter {j}/{m}"))
             bench_res["worker_cores"] = run_cores
+            bench_res.update(_worker_affinity(run_cores, strict_affinity))
             result["sweep"][str(t)] = bench_res
             del session
             gc.collect()
@@ -569,7 +600,7 @@ def worker(job_path: Path, result_path: Path) -> None:
         t0 = time.perf_counter()
         session = edge_runtime.make_session(
             onnx_path, threads=threads, spinning=spinning, worker_cores=worker_cores,
-            extra_config=extra_config, provider=provider)
+            extra_config=extra_config, provider=provider, strict_affinity=strict_affinity)
         result["session_create_ms"] = (time.perf_counter() - t0) * 1000
         result["model_size_bytes"] = Path(onnx_path).stat().st_size
 
@@ -583,6 +614,8 @@ def worker(job_path: Path, result_path: Path) -> None:
         result["forward"] = _forward_bench(
             session, image_u8, warmup, iters,
             progress=lambda j, m: progress(f"forward iter {j}/{m}"))
+        result.update(_worker_affinity(worker_cores, strict_affinity))
+        result["reader_cores_actual"] = None
 
         paths = _list_images(job["images"]) if job.get("images") else []
         if paths:
@@ -596,7 +629,7 @@ def worker(job_path: Path, result_path: Path) -> None:
             result["e2e_serial"] = result["e2e_serial_rounds"][0]
             del session
             gc.collect()
-            modes_to_run = job.get("pipeline_modes") or list(PIPELINE_MODES)
+            modes_to_run = job.get("pipeline_modes") or DEFAULT_PIPELINE_MODES
             result["e2e_pipelines"] = {}
             for mode in modes_to_run:
                 result["e2e_pipelines"][mode] = []
@@ -605,7 +638,8 @@ def worker(job_path: Path, result_path: Path) -> None:
                     result["e2e_pipelines"][mode].append(_e2e_pipelined(
                         paths, res, num_select, onnx_path, mode, threads,
                         int(job.get("reader_core", 0)),
-                        f"e2e_{mode} r{r + 1}", progress, worker_cores=worker_cores))
+                        f"e2e_{mode} r{r + 1}", progress, worker_cores=worker_cores,
+                         extra_config=extra_config, provider=provider, strict_affinity=strict_affinity))
             if "pinned31" in result["e2e_pipelines"] and result["e2e_pipelines"]["pinned31"]:
                 result["e2e_pipelined"] = result["e2e_pipelines"]["pinned31"][0]
         else:
@@ -621,9 +655,9 @@ def worker(job_path: Path, result_path: Path) -> None:
 
 # ------------------------------- membw side --------------------------------
 
-def _membw_worker(core: int | None, n_floats: int, iters: int, barrier, out_q) -> None:
+def _membw_worker(core: int | None, n_floats: int, iters: int, barrier, out_q, strict_affinity: bool) -> None:
     if core is not None:
-        edge_runtime.pin_process([core])
+        edge_runtime.pin_process([core], strict=strict_affinity)
     a = np.ones(n_floats, dtype=np.float32)
     b = np.full(n_floats, 2.0, dtype=np.float32)
     c = np.empty(n_floats, dtype=np.float32)
@@ -649,7 +683,7 @@ def _membw_worker(core: int | None, n_floats: int, iters: int, barrier, out_q) -
         out_q.put((copy_s, add_s))
 
 
-def _membw_bench(threads_list: list[int], total_mb: int, iters: int, out_dir: Path) -> None:
+def _membw_bench(threads_list: list[int], total_mb: int, iters: int, out_dir: Path, strict_affinity: bool) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     try:
         avail = sorted(os.sched_getaffinity(0))
@@ -669,7 +703,7 @@ def _membw_bench(threads_list: list[int], total_mb: int, iters: int, out_dir: Pa
             core = avail[idx % len(avail)] if avail else None
             p = ctx.Process(
                 target=_membw_worker,
-                args=(core, per_floats, iters, barrier, out_q if idx == 0 else None),
+                args=(core, per_floats, iters, barrier, out_q if idx == 0 else None, strict_affinity),
             )
             p.start()
             procs.append(p)
@@ -692,7 +726,8 @@ def _membw_bench(threads_list: list[int], total_mb: int, iters: int, out_dir: Pa
             "add_gbps": round(add_gbps, 2),
         })
 
-    payload = {"runtime": edge_runtime.runtime_info(), "soc": _soc_status(), "results": rows}
+    payload = {"runtime": edge_runtime.runtime_info(), "soc": _soc_status(),
+               "development_smoke": not strict_affinity, "results": rows}
     (out_dir / "membw_summary.json").write_text(json.dumps(payload, indent=2))
     md_lines = [
         "# RPi5 Memory Bandwidth Baseline (multi-process numpy)", "",
@@ -735,9 +770,9 @@ def _markdown(results):
     lines = [
         "# RPi5 bench summary", "",
         "| model | precision | fwd p50 ms | fwd p95 ms | serial p50 ms | "
-        "serial fps | shared4 fps | shared4_nospin fps | pinned31 fps | "
+        "serial fps | shared4 fps | shared4_nospin fps | pinned31 fps | pinned22 fps | "
         "pre share | peak RSS MB | match(0.99/0.75/0.50) |",
-        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for r in results:
         fwd = r.get("forward") or {}
@@ -762,6 +797,7 @@ def _markdown(results):
             f"| {fps_rounds(pipes.get('shared4'))} "
             f"| {fps_rounds(pipes.get('shared4_nospin'))} "
             f"| {fps_rounds(pipes.get('pinned31'))} "
+            f"| {fps_rounds(pipes.get('pinned22'))} "
             f"| {(pre_share if pre_share is not None else float('nan')):.2f} "
             f"| {r.get('peak_rss_kb', 0) / 1024:.0f} "
             f"| {match_str} |")
@@ -815,7 +851,9 @@ def main() -> None:
                         help="comma-separated ORT session config key=value entries")
     parser.add_argument("--provider", choices=["cpu", "xnnpack"], default="cpu")
     parser.add_argument("--pipeline-modes", type=str, default=None,
-                        help="comma-separated subset of shared4,shared4_nospin,pinned31")
+                        help=f"comma-separated subset of {','.join(PIPELINE_MODES)}")
+    parser.add_argument("--allow-unpinned", action="store_true",
+                        help="development smoke only; affinity evidence is marked unverified")
     parser.add_argument("--reader-core", type=int, default=0)
     parser.add_argument("--cool-temp", type=float, default=60.0)
     parser.add_argument("--cool-max-wait", type=float, default=120.0)
@@ -838,6 +876,10 @@ def main() -> None:
     parser.add_argument("--only", type=str, default=None)
     args = parser.parse_args()
 
+    if args.command == "__worker__":
+        worker(args.job, args.result)
+        return
+
     worker_cores = (
         [int(c) for c in args.worker_cores.split(",") if c.strip()]
         if args.worker_cores and args.worker_cores.lower() != "none"
@@ -847,15 +889,17 @@ def main() -> None:
         [m.strip() for m in args.pipeline_modes.split(",") if m.strip()]
         if args.pipeline_modes else None
     )
+    if pipeline_modes and set(pipeline_modes) - set(PIPELINE_MODES):
+        parser.error(f"--pipeline-modes accepts only {','.join(PIPELINE_MODES)}")
+    if pipeline_modes and (not args.images or not _list_images(args.images)):
+        parser.error("--pipeline-modes requires a nonempty --images directory")
+    if not args.allow_unpinned and edge_runtime.read_affinity() is None:
+        parser.error("Linux affinity is unavailable; use --allow-unpinned for a development smoke run")
     extra_config = _parse_kv(args.extra_config)
-
-    if args.command == "__worker__":
-        worker(args.job, args.result)
-        return
 
     if args.membw:
         t_list = [int(t) for t in args.membw_threads.split(",") if t.strip()]
-        _membw_bench(t_list, args.membw_mb, args.membw_iters, args.out)
+        _membw_bench(t_list, args.membw_mb, args.membw_iters, args.out, not args.allow_unpinned)
         return
 
     if args.models is None:
@@ -865,6 +909,10 @@ def main() -> None:
     models = json.loads(args.models.read_text())["models"]
     for m in models:
         m["onnx"] = str((base / m["onnx"]).resolve())
+        if isinstance(m.get("ap"), dict):
+            ap = m["ap"]
+            ap["datasets"] = edge_runtime.coco_ap_dataset(ap.get("images"), ap.get("full_val2017"))
+            ap["full_val2017"] = ap["datasets"] == "coco_val2017"
         if m.get("refs"):
             m["refs"] = str((base / m["refs"]).resolve())
     if args.only:
@@ -888,7 +936,7 @@ def main() -> None:
             job = {
                 "model": m, "index": i + 1, "total": len(targets),
                 "threads": args.threads, "spinning": args.spinning,
-                "worker_cores": worker_cores, "extra_config": extra_config,
+                "worker_cores": worker_cores, "extra_config": extra_config, "allow_unpinned": args.allow_unpinned,
                 "provider": args.provider, "warmup": args.warmup, "iters": args.iters,
                 "profile_threads": p_threads, "profile_out": str(prof_dir),
                 "keep_trace": args.keep_trace,
@@ -900,6 +948,8 @@ def main() -> None:
         (out_dir / "profile_summary.md").write_text(md)
         print(f"[bench] profile summary written to {out_dir / 'profile_summary.json'}", flush=True)
         print(md, flush=True)
+        if any("error" in result for result in results):
+            raise SystemExit("[bench] one or more profile jobs failed")
         return
 
     # optional thread sweep (forward only) on a subset of models
@@ -912,7 +962,7 @@ def main() -> None:
             _cool_down(args.cool_temp, args.cool_max_wait, args.cool_sleep)
             job = {"model": m, "index": i + 1, "total": len(targets),
                    "threads": args.threads, "spinning": args.spinning,
-                   "worker_cores": worker_cores, "extra_config": extra_config,
+                   "worker_cores": worker_cores, "extra_config": extra_config, "allow_unpinned": args.allow_unpinned,
                    "provider": args.provider, "warmup": args.warmup,
                    "iters": args.iters, "sweep_threads": sweep,
                    "reader_core": args.reader_core}
@@ -925,7 +975,7 @@ def main() -> None:
         _cool_down(args.cool_temp, args.cool_max_wait, args.cool_sleep)
         job = {"model": m, "index": i + 1, "total": total,
                "threads": args.threads, "spinning": args.spinning,
-               "worker_cores": worker_cores, "extra_config": extra_config,
+               "worker_cores": worker_cores, "extra_config": extra_config, "allow_unpinned": args.allow_unpinned,
                "provider": args.provider, "pipeline_modes": pipeline_modes,
                "warmup": args.warmup, "iters": args.iters,
                "reader_core": args.reader_core,
@@ -952,8 +1002,8 @@ def _run_worker(job, out_dir, name):
 
 SCORECARD_COLUMNS = [
     "model", "group", "precision", "total_params_M", "enc_params_M",
-    "enc_prune_pct", "size_MB", "size_save_pct", "rss_MB", "ap", "ap_imgs",
-    "delta_ap", "fwd_p50_ms", "pinned31_fps", "shared4_fps",
+    "enc_prune_pct", "size_MB", "size_save_pct", "rss_MB", "ap", "ap_imgs", "ap_dataset",
+    "delta_ap", "fwd_p50_ms", "pinned31_fps", "pinned22_fps", "shared4_fps",
     "pinned31_vs_shared4", "speedup_vs_base",
     "speedup_vs_nano", "match_099_075_050",
 ]
@@ -989,8 +1039,8 @@ def _scorecard_outputs(results, models_by_name):
     def _ap_info(r):
         ap_obj = _get(r, "ap")
         if isinstance(ap_obj, dict) and ap_obj.get("AP") is not None:
-            return _scale_ap(ap_obj["AP"]), ap_obj.get("images")
-        return None, (ap_obj.get("images") if isinstance(ap_obj, dict) else None)
+            return _scale_ap(ap_obj["AP"]), ap_obj.get("images"), ap_obj.get("datasets", "")
+        return None, None, ""
 
     def _speedup(r, ref_r):
         if not ref_r:
@@ -1015,7 +1065,7 @@ def _scorecard_outputs(results, models_by_name):
         enc_params = _get(r, "encoder_params")
         size_bytes = r.get("model_size_bytes")
         rss_kb = r.get("peak_rss_kb")
-        ap_val, ap_imgs = _ap_info(r)
+        ap_val, ap_imgs, ap_dataset = _ap_info(r)
         fwd_p50 = (r.get("forward") or {}).get("p50_ms")
         p31_fps = _pinned31_fps(r)
         s4_fps = _pipeline_mode_fps(r, "shared4")
@@ -1036,8 +1086,8 @@ def _scorecard_outputs(results, models_by_name):
             base_size = base_r.get("model_size_bytes")
             if size_bytes is not None and base_size and base_size > 0:
                 size_save_pct = 100.0 * (base_size - size_bytes) / base_size
-            base_ap, _ = _ap_info(base_r)
-            if ap_val is not None and base_ap is not None:
+            base_ap, _, base_dataset = _ap_info(base_r)
+            if ap_val is not None and base_ap is not None and ap_dataset == base_dataset == "coco_val2017":
                 delta_ap = ap_val - base_ap
 
         sp_base = _speedup(r, base_r)
@@ -1070,6 +1120,7 @@ def _scorecard_outputs(results, models_by_name):
         c_dap, m_dap = fmt(delta_ap, "+.2f")
         c_fwd, m_fwd = fmt(fwd_p50, ".2f")
         c_fps, m_fps = fmt(p31_fps, ".2f")
+        c_p22, m_p22 = fmt(_pipeline_mode_fps(r, "pinned22"), ".2f")
         c_s4, m_s4 = fmt(s4_fps, ".2f")
         c_p31g, m_p31g = fmt(p31_gain, ".2f", "x")
         c_spb, m_spb = fmt(sp_base, ".2f", "x")
@@ -1077,12 +1128,12 @@ def _scorecard_outputs(results, models_by_name):
 
         csv_rows.append([
             name, group or "", precision, c_tot, c_enc, c_prn, c_sz, c_ssv,
-            c_rss, c_ap, c_imgs, c_dap, c_fwd, c_fps, c_s4, c_p31g, c_spb,
+            c_rss, c_ap, c_imgs, ap_dataset, c_dap, c_fwd, c_fps, c_p22, c_s4, c_p31g, c_spb,
             c_spn, match_str,
         ])
         md_rows.append([
             name, group or "-", precision, m_tot, m_enc, m_prn, m_sz, m_ssv,
-            m_rss, m_ap, m_imgs, m_dap, m_fwd, m_fps, m_s4, m_p31g, m_spb,
+            m_rss, m_ap, m_imgs, ap_dataset or "-", m_dap, m_fwd, m_fps, m_p22, m_s4, m_p31g, m_spb,
             m_spn, match_str or "-",
         ])
 
@@ -1092,11 +1143,8 @@ def _scorecard_outputs(results, models_by_name):
     writer.writerows(csv_rows)
     csv_text = buf.getvalue()
 
-    aligns = [
-        "---", "---", "---", "---:", "---:", "---:", "---:", "---:",
-        "---:", "---:", "---:", "---:", "---:", "---:", "---:", "---:",
-        "---:", "---:", "---:",
-    ]
+    aligns = ["---" if column in {"model", "group", "precision", "ap_dataset"} else "---:"
+              for column in SCORECARD_COLUMNS]
     md_lines = [
         "# RPi5 Edge Scorecard", "",
         "| " + " | ".join(SCORECARD_COLUMNS) + " |",
@@ -1118,6 +1166,8 @@ def _finish(results, out_dir, models_by_name=None):
     print(f"[bench] summary written to {out_dir / 'bench_summary.json'}", flush=True)
     print(f"[bench] scorecard written to {out_dir / 'edge_scorecard.md'}", flush=True)
     print(_markdown(results), flush=True)
+    if any("error" in result for result in results):
+        raise SystemExit("[bench] one or more benchmark jobs failed")
 
 
 if __name__ == "__main__":

@@ -71,12 +71,26 @@ def _collect(backbone: nn.Module, module: nn.Module, batches: ImageBatches, devi
         handle.remove()
 
 
+def _holdout_nrmse(pairs, collect):
+    sse = {name: 0.0 for name, _, _ in pairs}
+    sst = 0.0
+
+    def visit(features, target):
+        nonlocal sst
+        for name, weight, bias in pairs:
+            error = nn.functional.linear(features, weight.double(), bias.double()) - target
+            sse[name] += float(error.square().sum())
+        sst += float(target.square().sum())
+
+    collect(visit)
+    return {name: math.sqrt(value / max(sst, 1e-12)) for name, value in sse.items()}
+
+
 def _choose(normal: _Normal, lam_grid: Sequence[float],
             holdout_eval: Callable[[list[tuple[str, torch.Tensor, torch.Tensor]]], dict[str, float]]):
     candidates = [(f"{float(lam):g}", *normal.solve(float(lam))) for lam in lam_grid]
     scores = holdout_eval(candidates)
-    name = min((n for n, _w, _b in candidates), key=lambda n: scores[n])
-    weight, bias = next((w, b) for n, w, b in candidates if n == name)
+    name, weight, bias = min(candidates, key=lambda item: scores[item[0]])
     return name, weight, bias, scores
 
 
@@ -101,18 +115,10 @@ def refit_mlp_fc2_sequential(student_bb: nn.Module, source_bb: nn.Module, calib:
         _collect(student_bb, mlp, calib, device, lambda x: normal.add(features(x), target(x)))
 
         def holdout_eval(candidates):
-            sse = {name: 0.0 for name, _w, _b in candidates}
-            sse["before"], sst = 0.0, 0.0
-            pairs = list(candidates) + [("before", mlp.fc2.weight, mlp.fc2.bias)]
-
-            def visit(x):
-                nonlocal sst
-                h, y = features(x), target(x)
-                for name, w, b in pairs:
-                    sse[name] += float((nn.functional.linear(h, w.double(), b.double()) - y).square().sum())
-                sst += float(y.square().sum())
-            _collect(student_bb, mlp, holdout, device, visit)
-            return {name: math.sqrt(value / max(sst, 1e-12)) for name, value in sse.items()}
+            pairs = [*candidates, ("before", mlp.fc2.weight, mlp.fc2.bias)]
+            def collect(visit):
+                _collect(student_bb, mlp, holdout, device, lambda x: visit(features(x), target(x)))
+            return _holdout_nrmse(pairs, collect)
 
         name, weight, bias, scores = _choose(normal, lam_grid, holdout_eval)
         applied = scores[name] < scores["before"]
@@ -279,16 +285,8 @@ def refit_attention_output_sequential(dense_bb: nn.Module, reference_bb: nn.Modu
             run(calib, normal.add)
 
             def holdout_eval(candidates):
-                sse = {name: 0.0 for name, _w, _b in candidates}
-                sse["before"], totals = 0.0, {"sst": 0.0}
-                pairs = list(candidates) + [("before", dense_out.weight, dense_out.bias)]
-
-                def visit(ctx, y):
-                    for name, w, b in pairs:
-                        sse[name] += float((nn.functional.linear(ctx, w.double(), b.double()) - y).square().sum())
-                    totals["sst"] += float(y.square().sum())
-                run(holdout, visit)
-                return {name: math.sqrt(value / max(totals["sst"], 1e-12)) for name, value in sse.items()}
+                pairs = [*candidates, ("before", dense_out.weight, dense_out.bias)]
+                return _holdout_nrmse(pairs, lambda visit: run(holdout, visit))
 
             name, weight, bias, scores = _choose(normal, lam_grid, holdout_eval)
             applied = scores[name] < scores["before"]
@@ -358,20 +356,14 @@ def refit_attention_output_sequential(dense_bb: nn.Module, reference_bb: nn.Modu
         orig_out_b = dense_out.bias.detach().clone()
 
         def eval_cached_holdout(candidates, include_before: bool = False):
-            sse = {name: 0.0 for name, _w, _b in candidates}
             pairs = list(candidates)
             if include_before:
-                sse["before"] = 0.0
                 pairs.append(("before", orig_out_w, orig_out_b))
-            sst = 0.0
-            for x_cpu, y_cpu in holdout_pairs:
-                x_dev = x_cpu.to(device)
-                y_dev = y_cpu.to(device, dtype=torch.float64)
-                ctx = stu_attn(x_dev)[0].double()
-                for name, w, b in pairs:
-                    sse[name] += float((nn.functional.linear(ctx, w.double(), b.double()) - y_dev).square().sum())
-                sst += float(y_dev.square().sum())
-            return {name: math.sqrt(value / max(sst, 1e-12)) for name, value in sse.items()}
+
+            def collect(visit):
+                for x, y in holdout_pairs:
+                    visit(stu_attn(x.to(device))[0].double(), y.to(device, dtype=torch.float64))
+            return _holdout_nrmse(pairs, collect)
 
         name_base, w_base, b_base, scores_base = _choose(
             normal_base, lam_grid, lambda cands: eval_cached_holdout(cands, include_before=True)
@@ -419,7 +411,8 @@ def refit_attention_output_sequential(dense_bb: nn.Module, reference_bb: nn.Modu
             dense_out.weight.copy_(orig_out_w)
             dense_out.bias.copy_(orig_out_b)
 
-        del calib_pairs, holdout_pairs
+        calib_pairs.clear()
+        holdout_pairs.clear()
         rows.append({
             "block": block,
             "kind": "attention_output",

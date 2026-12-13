@@ -12,6 +12,7 @@ import argparse
 import json
 import random
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -21,6 +22,7 @@ sys.path.insert(0, str(ROOT / "deploy" / "rpi5"))
 
 import numpy as np
 import torch
+from scipy.optimize import linear_sum_assignment
 
 import edge_runtime
 from rfdetr.deploy.edge_export import (
@@ -42,6 +44,8 @@ FIXED_SEED = 20261028
 MATCH_GATE = 0.99
 SCORE_THRESHOLD = 0.3
 IOU_THRESHOLD = 0.99
+BOXES_ATOL = 1e-4
+LOGITS_ATOL = 1e-3
 
 
 def select_val_images(coco_root: Path, count: int, seed: int) -> list[dict]:
@@ -69,9 +73,11 @@ def box_iou_xyxy(a: np.ndarray, b: np.ndarray) -> np.ndarray:
 
 def top_dets(boxes: np.ndarray, logits: np.ndarray, k: int):
     """Top-k flattened query-class detections as (labels, xyxy boxes, scores)."""
-    prob = 1.0 / (1.0 + np.exp(-logits[0].astype(np.float64)))
+    prob = 1.0 / (1.0 + np.exp(np.clip(-logits[0].astype(np.float64), -709, 709)))
     flat = prob.reshape(-1).astype(np.float32)
     k = min(k, flat.shape[0])
+    if not k:
+        return np.empty(0, dtype=int), np.empty((0, 4)), np.empty(0)
     part = np.argpartition(-flat, k - 1)[:k]
     order = np.argsort(-flat[part])
     top = part[order]
@@ -84,41 +90,93 @@ def top_dets(boxes: np.ndarray, logits: np.ndarray, k: int):
     return labels, xyxy, scores
 
 
-def consistency_report(ref_boxes, ref_logits, ort_boxes, ort_logits) -> dict:
-    diffs = {
-        "boxes_max_abs_diff": float(np.abs(ref_boxes - ort_boxes).max()),
-        "boxes_mean_abs_diff": float(np.abs(ref_boxes - ort_boxes).mean()),
-        "logits_max_abs_diff": float(np.abs(ref_logits - ort_logits).max()),
-        "logits_mean_abs_diff": float(np.abs(ref_logits - ort_logits).mean()),
+def consistency_report(ref_boxes, ref_logits, ort_boxes, ort_logits,
+                       *, boxes_atol=BOXES_ATOL, logits_atol=LOGITS_ATOL) -> dict:
+    report = {
+        "boxes_max_abs_diff": None,
+        "boxes_mean_abs_diff": None,
+        "logits_max_abs_diff": None,
+        "logits_mean_abs_diff": None,
+        "per_image": [],
+        "match_rate_overall": None,
+        "match_rate_min_image": None,
+        "gate": MATCH_GATE,
+        "boxes_atol": boxes_atol,
+        "logits_atol": logits_atol,
+        "finite": all(np.isfinite(a).all() for a in (ref_boxes, ref_logits, ort_boxes, ort_logits)),
+        "passed": False,
     }
-    per_image = []
-    total_matched = total_checked = 0
+    failures = report["failures"] = []
+    if (ref_boxes.ndim != 3 or ref_logits.ndim != 3 or ref_boxes.shape[-1] != 4
+            or not ref_boxes.shape[0] or not ref_logits.shape[-1]
+            or ref_boxes.shape[:2] != ref_logits.shape[:2]
+            or ref_boxes.shape != ort_boxes.shape or ref_logits.shape != ort_logits.shape):
+        failures.append("invalid or mismatched output shapes")
+    if not report["finite"]:
+        failures.append("non-finite output")
+    if failures:
+        return report
+
+    for name, ref, ort in (("boxes", ref_boxes, ort_boxes), ("logits", ref_logits, ort_logits)):
+        with np.errstate(over="ignore"):
+            diff = np.abs(ref.astype(np.float64) - ort.astype(np.float64))
+        if not np.isfinite(diff).all():
+            failures.append(f"non-finite {name} difference")
+            continue
+        report[f"{name}_max_abs_diff"] = float(diff.max(initial=0))
+        report[f"{name}_mean_abs_diff"] = float(diff.mean()) if diff.size else 0.0
+        if report[f"{name}_max_abs_diff"] > report[f"{name}_atol"]:
+            failures.append(f"{name} max absolute difference exceeds tolerance")
+
+    total_ref = total_ort = total_matched = 0
     for i in range(ref_boxes.shape[0]):
         ref_labels, ref_xyxy, ref_scores = top_dets(ref_boxes[i:i + 1], ref_logits[i:i + 1], 100)
-        ort_labels, ort_xyxy, _ = top_dets(ort_boxes[i:i + 1], ort_logits[i:i + 1], 100)
-        keep = ref_scores > SCORE_THRESHOLD
-        checked = int(keep.sum())
+        ort_labels, ort_xyxy, ort_scores = top_dets(ort_boxes[i:i + 1], ort_logits[i:i + 1], 100)
+        ref_keep = ref_scores > SCORE_THRESHOLD
+        ort_keep = ort_scores > SCORE_THRESHOLD
+        ref_labels, ref_xyxy = ref_labels[ref_keep], ref_xyxy[ref_keep]
+        ort_labels, ort_xyxy = ort_labels[ort_keep], ort_xyxy[ort_keep]
+        checked, ort_checked = len(ref_labels), len(ort_labels)
         matched = 0
-        for label, box in zip(ref_labels[keep], ref_xyxy[keep]):
-            same = ort_labels == label
-            if same.any() and box_iou_xyxy(box, ort_xyxy[same]).max() > IOU_THRESHOLD:
-                matched += 1
-        per_image.append({
+        if checked and ort_checked:
+            allowed = np.stack([
+                (label == ort_labels) & (box_iou_xyxy(box, ort_xyxy) > IOU_THRESHOLD)
+                for label, box in zip(ref_labels, ref_xyxy)
+            ])
+            rows, cols = linear_sum_assignment(allowed.astype(np.int8), maximize=True)
+            matched = int(allowed[rows, cols].sum())
+        elif checked != ort_checked:
+            failures.append(f"empty-output mismatch on reference index {i}")
+        report["per_image"].append({
             "checked": checked,
+            "ort_checked": ort_checked,
             "matched": matched,
-            "match_rate": (matched / checked) if checked else 1.0,
+            "match_rate": matched / max(checked, ort_checked) if checked or ort_checked else 1.0,
         })
+        total_ref += checked
+        total_ort += ort_checked
         total_matched += matched
-        total_checked += checked
-    overall = (total_matched / total_checked) if total_checked else 1.0
-    return {
-        **diffs,
-        "per_image": per_image,
-        "match_rate_overall": overall,
-        "match_rate_min_image": min(r["match_rate"] for r in per_image),
-        "gate": MATCH_GATE,
-        "passed": overall >= MATCH_GATE,
-    }
+
+    report["match_rate_ref_to_ort"] = total_matched / total_ref if total_ref else float(not total_ort)
+    report["match_rate_ort_to_ref"] = total_matched / total_ort if total_ort else float(not total_ref)
+    report["match_rate_overall"] = min(report["match_rate_ref_to_ort"], report["match_rate_ort_to_ref"])
+    report["match_rate_min_image"] = min(row["match_rate"] for row in report["per_image"])
+    if report["match_rate_overall"] < MATCH_GATE:
+        failures.append("bidirectional match rate below threshold")
+    report["passed"] = not failures
+    return report
+
+
+def _check_fp32_export(candidate, ref_inputs, ref_boxes, ref_logits, args):
+    session = edge_runtime.make_session(candidate, threads=args.ort_threads)
+    ort_boxes, ort_logits = zip(*(
+        edge_runtime.run_ortvalue(session, ref_inputs[i:i + 1])
+        for i in range(len(ref_inputs))
+    ))
+    return consistency_report(ref_boxes, ref_logits, np.concatenate(ort_boxes),
+                              np.concatenate(ort_logits), boxes_atol=args.boxes_atol,
+                              logits_atol=args.logits_atol)
+
 
 
 def main() -> None:
@@ -134,6 +192,8 @@ def main() -> None:
     parser.add_argument("--coco-root", type=Path, default=None,
                         help="required in single-graph mode; optional consistency check in --split")
     parser.add_argument("--refs", type=int, default=16)
+    parser.add_argument("--boxes-atol", type=float, default=BOXES_ATOL)
+    parser.add_argument("--logits-atol", type=float, default=LOGITS_ATOL)
     parser.add_argument("--seed", type=int, default=FIXED_SEED)
     parser.add_argument("--ort-threads", type=int, default=8)
     parser.add_argument("--stage2-config", type=Path, default=None)
@@ -156,6 +216,8 @@ def main() -> None:
     parser.add_argument("--decoder-layers", type=int, default=None,
                         help="truncate detector decoder to its first D layers before export")
     args = parser.parse_args()
+    if args.refs < 1 or any(not np.isfinite(v) or v < 0 for v in (args.boxes_atol, args.logits_atol)):
+        parser.error("--refs must be positive and FP32 tolerances must be finite and nonnegative")
 
     device = torch.device("cpu")
     torch.manual_seed(args.seed)
@@ -181,6 +243,8 @@ def main() -> None:
     # ---- eager references on the unmodified model (export semantics) ----
     model.export()  # rebind forward -> forward_export; no weight changes
     images_meta = select_val_images(args.coco_root, args.refs, args.seed)
+    if not images_meta:
+        parser.error("FP32 export needs at least one reference image")
     ref_inputs, ref_boxes, ref_logits, image_ids = [], [], [], []
     with torch.no_grad():
         for entry in images_meta:
@@ -196,13 +260,6 @@ def main() -> None:
     ref_inputs = np.stack(ref_inputs)
     ref_boxes = np.stack(ref_boxes)
     ref_logits = np.stack(ref_logits)
-    np.savez_compressed(
-        out_dir / "refs.npz",
-        image_ids=np.asarray(image_ids, dtype=np.int64),
-        inputs=ref_inputs,
-        ref_boxes=ref_boxes,
-        ref_logits=ref_logits,
-    )
 
     # ---- graph-level optimizations on the export copy ----
     bake_info = bake_position_encoding(model, args.resolution)
@@ -210,28 +267,38 @@ def main() -> None:
     ls_fold_info = fold_layerscale_into_linear(model) if args.fold_layerscale else None
     eager_info = convert_dinov2_sdpa_to_eager(model) if args.eager_attention else None
 
-    onnx_path = export_edge_onnx(
-        model, args.resolution, out_dir / "model.onnx", device,
-        simplify=args.simplify)
-    print(f"[export] wrote {onnx_path} ({time.time() - t0:.1f}s)", flush=True)
+    onnx_path = out_dir / "model.onnx"
+    with tempfile.TemporaryDirectory(prefix=".fp32-export-", dir=out_dir) as staging:
+        candidate = Path(staging) / onnx_path.name
+        try:
+            export_edge_onnx(model, args.resolution, candidate, device, simplify=args.simplify)
+            report = _check_fp32_export(candidate, ref_inputs, ref_boxes, ref_logits, args)
+        except Exception as error:
+            report = {"passed": False, "failures": [f"{type(error).__name__}: {error}"]}
+        report["image_ids"] = image_ids
+        if not report["passed"]:
+            if candidate.exists():
+                failed = out_dir / "failed_fp32" / Path(staging).name.removeprefix(".fp32-export-")
+                failed.mkdir(parents=True)
+                quarantined = failed / candidate.name
+                candidate.replace(quarantined)
+                report["failed_onnx"] = str(quarantined.relative_to(out_dir))
+            write_json(out_dir / "consistency.json", report)
+            raise SystemExit("[export] FP32 gate failed: " + "; ".join(report["failures"]))
+        candidate.replace(onnx_path)
 
-    # ---- ORT CPU consistency vs eager references ----
-    session = edge_runtime.make_session(onnx_path, threads=args.ort_threads)
-    ort_boxes, ort_logits = [], []
-    for i in range(ref_inputs.shape[0]):
-        boxes, logits = edge_runtime.run_ortvalue(session, ref_inputs[i:i + 1])
-        ort_boxes.append(boxes[0])
-        ort_logits.append(logits[0])
-    ort_boxes = np.stack(ort_boxes)
-    ort_logits = np.stack(ort_logits)
-    report = consistency_report(ref_boxes, ref_logits, ort_boxes, ort_logits)
-    report["image_ids"] = image_ids
     write_json(out_dir / "consistency.json", report)
-    print(f"[export] consistency match_rate={report['match_rate_overall']:.4f} "
-          f"min_image={report['match_rate_min_image']:.4f} "
+    print(f"[export] wrote {onnx_path} ({time.time() - t0:.1f}s) "
+          f"match_rate={report['match_rate_overall']:.4f} "
           f"boxes_maxdiff={report['boxes_max_abs_diff']:.3e} "
-          f"logits_maxdiff={report['logits_max_abs_diff']:.3e} "
-          f"passed={report['passed']}", flush=True)
+          f"logits_maxdiff={report['logits_max_abs_diff']:.3e}", flush=True)
+    np.savez_compressed(
+        out_dir / "refs.npz",
+        image_ids=np.asarray(image_ids, dtype=np.int64),
+        inputs=ref_inputs,
+        ref_boxes=ref_boxes,
+        ref_logits=ref_logits,
+    )
 
     num_queries = int(ref_logits.shape[1])
     num_classes = int(ref_logits.shape[2])
@@ -280,9 +347,6 @@ def main() -> None:
         meta["stage2_run_config"] = str(args.stage2_config)
     write_json(out_dir / "model_meta.json", meta)
 
-    if not report["passed"]:
-        print(f"[export] GATE FAILED for {out_dir}", flush=True)
-        sys.exit(2)
 
 
 def _git_sha() -> str:

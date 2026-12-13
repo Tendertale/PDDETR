@@ -29,8 +29,7 @@ def gt_anchored_positive_soft_kd(
             ):
                 if tq.numel() == 0:
                     continue
-                sq, sg = sq.to(device), sg.to(device)
-                tq, tg = tq.to(device), tg.to(device)
+                sq, sg, tq, tg = (idx.to(device) for idx in (sq, sg, tq, tg))
                 labels = target["labels"]
                 teacher_boxes = box_cxcywh_to_xyxy(teacher_outputs["pred_boxes"][batch, tq])
                 gt_boxes = box_cxcywh_to_xyxy(target["boxes"][tg])
@@ -59,9 +58,7 @@ def gt_anchored_positive_soft_kd(
         zero_hs = student_hs[:, :0].float().sum()
         return zero_cls, zero_hs, gt_total, gt_hit, pos_pairs
 
-    batch_ids = torch.cat(batch_ids)
-    student_ids = torch.cat(student_ids)
-    teacher_ids = torch.cat(teacher_ids)
+    batch_ids, student_ids, teacher_ids = map(torch.cat, (batch_ids, student_ids, teacher_ids))
     z_s = student_logits[batch_ids, student_ids].float() / temperature
     z_t = teacher_logits[batch_ids, teacher_ids].detach().float() / temperature
     p_t = z_t.sigmoid()

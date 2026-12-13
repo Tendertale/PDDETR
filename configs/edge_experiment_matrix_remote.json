@@ -87,6 +87,8 @@
       "dynamic_per_channel": true,
       "vit_fusion": "full",
       "quantize_attention": true,
+      "groups": "encoder",
+      "expect_op_counts": ["QAttention=12", "SkipLayerNormalization>=1", "BiasGelu>=1"],
       "baseline": "medium_384_fp32_opt",
       "nano_ref": "nano_384_fp32_opt",
       "notes": "RF-DETR Nano 384 opt + QAttention + SkipLN/BiasGelu"
@@ -176,6 +178,8 @@
       "dynamic_per_channel": true,
       "vit_fusion": "full",
       "quantize_attention": true,
+      "groups": "encoder",
+      "expect_op_counts": ["QAttention=12", "SkipLayerNormalization>=1", "BiasGelu>=1"],
       "baseline": "medium_384_fp32_opt",
       "nano_ref": "nano_384_int8_dyn_full",
       "notes": "Stage2-SVD 384 opt + Attention/QAttention + SkipLN/BiasGelu"
@@ -253,6 +257,8 @@
       "dynamic_per_channel": true,
       "vit_fusion": "full",
       "quantize_attention": true,
+      "groups": "encoder",
+      "expect_op_counts": ["QAttention=12", "SkipLayerNormalization>=1", "BiasGelu>=1"],
       "baseline": "stage2_576_fp32_raw",
       "nano_ref": "nano_384_int8_dyn_full",
       "notes": "Stage2-SVD 576 opt + Attention/QAttention + SkipLN/BiasGelu"

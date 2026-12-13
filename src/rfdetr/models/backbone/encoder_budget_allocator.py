@@ -147,12 +147,13 @@ def plan_pipeline_budget(lut: MultiBatchLUT, target_ratio: float, param_cap_rati
         layer_options.append(options)
     for block in range(lut.layers):
         options = []
+        delta = {(kind, width): {b: lut.attn_delta(b, block, kind, width) for b in batches}
+                 for kind in ("qk", "v") for width in attn_grid}
         for wq in attn_grid:
             for wv in attn_grid:
                 params = ((lut.original_attn_width - wq) * heads * int(attn_unit_costs["qk"])
                           + (lut.original_attn_width - wv) * heads * int(attn_unit_costs["v"]))
-                deltas = {b: lut.attn_delta(b, block, "qk", wq)
-                          + lut.attn_delta(b, block, "v", wv) for b in batches}
+                deltas = {b: delta["qk", wq][b] + delta["v", wv][b] for b in batches}
                 options.append((params, deltas, ("attn", block, wq, wv)))
         layer_options.append(options)
 

@@ -257,7 +257,7 @@ class Stage1PruningController:
         groups = self.legal_groups()
         return groups[0] if groups else None
 
-    def select_latency_normalized_group(self, latency_saving, epsilon: float) -> dict[str, object] | None:
+    def select_latency_normalized_group(self, latency_saving, epsilon: float, groups=None) -> dict[str, object] | None:
         """Pick the legal group with the lowest ``score / max(saving, epsilon)``.
 
         ``latency_saving(block, width_before, width_after)`` returns the predicted
@@ -266,7 +266,8 @@ class Stage1PruningController:
         """
         if not epsilon > 0:
             raise ValueError("epsilon must be positive")
-        groups = self.legal_groups()
+        if groups is None:
+            groups = self.legal_groups()
         for group in groups:
             saving = float(latency_saving(group["block"], group["width_before"], group["width_after"]))
             group["latency_saving"] = saving
@@ -283,36 +284,35 @@ class Stage1PruningController:
             if torch.is_tensor(value) and value.shape == parameter.shape:
                 value.zero_()
 
+    def _limit_reason(self, steps: int, max_steps: int, budget_reason: str) -> str | None:
+        if self.prune_rounds >= self.max_rounds:
+            return "TARGET_UNREACHABLE_MAX_ROUNDS"
+        if steps >= max_steps:
+            return "TARGET_UNREACHABLE_MAX_STEPS"
+        reason = "TARGET_UNREACHABLE_MIN_WIDTH"
+        for active, cost in zip(self.active_indices, self.channel_costs):
+            if len(active) - self.granularity >= self.min_width:
+                if self.budget.can_remove_group(cost * self.granularity):
+                    return None
+                reason = budget_reason
+        return reason
+
     def stop_state_v2(self, predicted_ratios: Mapping[int, float], quota_ratios: Mapping[int, float],
                       optimizer_steps: int, max_optimizer_steps: int) -> str | None:
         """Pipeline v2 stop: every batch at/below its Stage 1 latency quota, or a limit hit."""
         if all(float(predicted_ratios[b]) <= float(quota_ratios[b]) for b in quota_ratios):
             return "STAGE1_QUOTA_REACHED"
-        if self.prune_rounds >= self.max_rounds:
-            return "TARGET_UNREACHABLE_MAX_ROUNDS"
-        if optimizer_steps >= max_optimizer_steps:
-            return "TARGET_UNREACHABLE_MAX_STEPS"
-        if self.legal_groups():
-            return None
-        if not any(width - self.granularity >= self.min_width for width in self.widths):
-            return "TARGET_UNREACHABLE_MIN_WIDTH"
-        return "STAGE1_PARAM_CAP_REACHED"
+        return self._limit_reason(optimizer_steps, max_optimizer_steps, "STAGE1_PARAM_CAP_REACHED")
 
     def _zero_state(self, optimizer: torch.optim.Optimizer | None, parameter: nn.Parameter,
                     channel_index: torch.Tensor, axis: int) -> None:
         if parameter.grad is not None:
-            if axis == 0:
-                parameter.grad.index_fill_(0, channel_index, 0)
-            else:
-                parameter.grad.index_fill_(1, channel_index, 0)
+            parameter.grad.index_fill_(axis, channel_index, 0)
         if optimizer is None:
             return
         for value in optimizer.state.get(parameter, {}).values():
             if torch.is_tensor(value) and value.shape == parameter.shape:
-                if axis == 0:
-                    value.index_fill_(0, channel_index, 0)
-                else:
-                    value.index_fill_(1, channel_index, 0)
+                value.index_fill_(axis, channel_index, 0)
 
     @torch.no_grad()
     def apply_group_mask(self, block: int, channels: Sequence[int],
@@ -389,23 +389,7 @@ class Stage1PruningController:
                    max_optimizer_steps: int) -> str | None:
         if predicted_latency_ratio <= self.target_latency_ratio:
             return "TARGET_REACHED"
-        if self.prune_rounds >= self.max_rounds:
-            return "TARGET_UNREACHABLE_MAX_ROUNDS"
-        if optimizer_steps >= max_optimizer_steps:
-            return "TARGET_UNREACHABLE_MAX_STEPS"
-        if self.legal_groups():
-            return None
-        capacity = any(width - self.granularity >= self.min_width for width in self.widths)
-        if not capacity:
-            return "TARGET_UNREACHABLE_MIN_WIDTH"
-        affordable = any(
-            width - self.granularity >= self.min_width
-            and self.budget.can_remove_group(self.channel_costs[block] * self.granularity)
-            for block, width in enumerate(self.widths)
-        )
-        if not affordable:
-            return "TARGET_UNREACHABLE_RESERVED_BUDGET"
-        return "TARGET_UNREACHABLE_NO_ACTION"
+        return self._limit_reason(optimizer_steps, max_optimizer_steps, "TARGET_UNREACHABLE_RESERVED_BUDGET")
 
     def dense_plan(self) -> dict[int, dict[str, list[int]]]:
         return {block: {"mlp": sorted(indices)} for block, indices in enumerate(self.active_indices)}

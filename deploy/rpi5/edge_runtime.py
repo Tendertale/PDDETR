@@ -83,24 +83,60 @@ def postprocess(boxes: np.ndarray, logits: np.ndarray, orig_hw, num_select: int)
     return {"scores": scores, "labels": labels.astype(np.int64), "boxes": xyxy}
 
 
-def pin_process(cores) -> bool:
-    """Pin all threads of the calling process (plus future child threads) to ``cores``."""
-    if hasattr(os, "sched_setaffinity"):
+def coco_ap_dataset(image_count, full_val2017: bool) -> str:
+    if image_count == 5000 and full_val2017 is True:
+        return "coco_val2017"
+    return f"coco_val{image_count}" if type(image_count) is int and image_count > 0 else "coco_val_unknown"
+
+
+def read_affinity() -> list[int] | None:
+    """Return the effective core mask of the calling thread."""
+    try:
+        return sorted(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        return None
+
+
+def _task_ids() -> list[int]:
+    task_dir = Path("/proc/self/task")
+    return [int(path.name) for path in task_dir.iterdir() if path.name.isdigit()] if task_dir.is_dir() else []
+
+
+def process_affinities() -> list[list[int]]:
+    """Read active thread masks after creating the ORT session."""
+    if not hasattr(os, "sched_getaffinity"):
+        return []
+    masks = set()
+    for tid in (0, *_task_ids()):
         try:
-            mask = {int(c) for c in cores}
-            tids = [0]
-            task_dir = Path("/proc/self/task")
-            if task_dir.is_dir():
-                tids.extend(int(p.name) for p in task_dir.iterdir() if p.name.isdigit())
-            for tid in set(tids):
-                try:
-                    os.sched_setaffinity(tid, mask)
-                except OSError:
-                    pass
-            return True
-        except (AttributeError, OSError, ValueError):
-            return False
-    return False
+            masks.add(tuple(sorted(os.sched_getaffinity(tid))))
+        except ProcessLookupError:
+            continue  # A helper thread exited between enumeration and the read.
+    return [list(mask) for mask in sorted(masks)]
+
+
+def _pin(cores, tids, strict: bool) -> bool:
+    mask = {int(core) for core in cores}
+    try:
+        for tid in tids:
+            try:
+                os.sched_setaffinity(tid, mask)
+                actual = os.sched_getaffinity(tid)
+                if actual != mask:
+                    raise RuntimeError(f"requested cores {sorted(mask)}, effective cores {sorted(actual)} for thread {tid}")
+            except ProcessLookupError:
+                if tid == 0:
+                    raise
+        return True
+    except (AttributeError, OSError, ValueError, RuntimeError) as error:
+        if strict:
+            raise RuntimeError(f"cannot pin to CPU cores {sorted(mask)}: {error}") from error
+        return False
+
+
+def pin_process(cores, strict: bool = True) -> bool:
+    """Pin and verify all live threads of the calling process on Linux."""
+    return _pin(cores, (0, *_task_ids()), strict)
 
 
 def runtime_info() -> dict:
@@ -121,7 +157,8 @@ def runtime_info() -> dict:
 def make_session(path, threads: int = 3, spinning: bool = False,
                  opt_level: str = "all", optimized_cache=None,
                  worker_cores=None, profile_prefix=None,
-                 extra_config: dict | None = None, provider: str = "cpu"):
+                 extra_config: dict | None = None, provider: str = "cpu",
+                 strict_affinity: bool = True):
     """CPUExecutionProvider session tuned for Raspberry Pi 5 core isolation.
 
     Defaults to ``threads=3`` and ``spinning=False`` so ORT yields immediately
@@ -130,7 +167,7 @@ def make_session(path, threads: int = 3, spinning: bool = False,
     the ORT thread pool so intra-op workers strictly inherit that core mask.
     """
     if worker_cores is not None:
-        pin_process(worker_cores)
+        pin_process(worker_cores, strict=strict_affinity)
     opts = ort.SessionOptions()
     opts.intra_op_num_threads = int(threads)
     opts.inter_op_num_threads = 1
@@ -164,7 +201,11 @@ def make_session(path, threads: int = 3, spinning: bool = False,
 
 
 def run_ortvalue(session, image_u8: np.ndarray):
-    """Run the session feeding ``images`` via OrtValue (zero extra copy)."""
+    """Wrap a contiguous CPU uint8 input in OrtValue for the ORT CPU path.
+
+    Making a non-contiguous input contiguous may copy. Other device/provider
+    paths may also require transfers.
+    """
     name = session.get_inputs()[0].name
     value = ort.OrtValue.ortvalue_from_numpy(np.ascontiguousarray(image_u8))
     return session.run(None, {name: value})
@@ -252,40 +293,37 @@ class SplitEdgeRuntime:
                 **decision}
 
 
-def pin_thread(cores) -> bool:
-    """Pin the calling thread to ``cores`` on Linux; no-op elsewhere."""
-    if hasattr(os, "sched_setaffinity"):
-        try:
-            os.sched_setaffinity(threading.get_native_id(), set(cores))
-            return True
-        except (AttributeError, OSError):
-            return False
-    return False
+def pin_thread(cores, strict: bool = True) -> bool:
+    """Pin and verify the calling thread on Linux."""
+    return _pin(cores, (0,), strict)
 
 
 class Prefetcher:
     """Background reader thread feeding preprocessed uint8 inputs through a
-    bounded queue. The reader is pinned to ``reader_core`` (Linux) so the main
+    bounded queue. Assigned reader cores are isolated from ORT workers so the main
     thread / ORT workers can own the remaining cores without a spinning reader
     competing with them."""
 
     SENTINEL = object()
 
     def __init__(self, paths, res: int, maxsize: int = 4,
-                 reader_core=None, decoder: str = "cv2"):
+                 reader_core=None, decoder: str = "cv2", strict_affinity: bool = True):
         self._paths = [str(p) for p in paths]
         self._res = int(res)
         self._decoder = decoder
         self._queue: queue.Queue = queue.Queue(maxsize=max(1, int(maxsize)))
-        self._reader_core = reader_core if reader_core is None else int(reader_core)
+        self._reader_cores = [reader_core] if isinstance(reader_core, int) else reader_core
+        self._strict_affinity = strict_affinity
+        self.reader_cores_actual = None
         self._thread = threading.Thread(target=self._run, daemon=True)
         self.error = None
 
     def _run(self):
-        cv2.setNumThreads(1)
-        if self._reader_core is not None:
-            pin_thread({self._reader_core})
         try:
+            cv2.setNumThreads(1)
+            if self._reader_cores is not None:
+                pin_thread(self._reader_cores, strict=self._strict_affinity)
+            self.reader_cores_actual = read_affinity()
             for path in self._paths:
                 image_u8, orig_hw = preprocess(path, self._res, decoder=self._decoder)
                 self._queue.put((path, image_u8, orig_hw))

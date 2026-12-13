@@ -78,11 +78,6 @@
     "min_v_width": 32,
     "couple_qk_v": true,
     "external_lut": true,
-    "latency_gate": {
-      "enabled": true,
-      "warmup": 5,
-      "measurements": 20
-    },
     "budget_source": "pipeline_rebudget",
     "plan_choice": "latency_constrained",
     "x2_latency_report": "/home/ardeon/ComputerVision/PMDETR_agent_runs/pipeline_v2_20261111/latency_stage1/latency_report.json",

@@ -4,7 +4,6 @@ set -euo pipefail
 usage() {
   cat >&2 <<'EOF'
 Usage:
-  run_encoder_budget_study.sh --prepare-score-ids COCO_ROOT SEED VERSION OUTPUT_DIR
   run_encoder_budget_study.sh --prepare-latency-ids COCO_ROOT SEED VERSION OUTPUT_DIR
   run_encoder_budget_study.sh RUN_ID WEIGHTS COCO_ROOT TRAIN_SCORE_IDS_JSON LATENCY_IDS_JSON FROZEN_FEATURE_PROTOCOL_JSON RATIO [RATIO ...]
   run_encoder_budget_study.sh --compare-score-stability RUN_ID OUTPUT_DIR STUDY_100 STUDY_200 STUDY_500
@@ -27,10 +26,6 @@ raw outputs and logs under RUN_ROOT on that server, then writes the final report
 there. It prints only step status and log paths; it does not stream full logs or
 retrieve/copy raw records to a local machine.
 
---prepare-score-ids creates one ordered 500-image sample from train2017 and
-100/200-image prefix lists. SEED and VERSION are required; the output directory
-must be new. The mode creates ID manifests only and does not start scoring.
-
 --prepare-latency-ids creates the single ordered 500-image val2017 latency
 sample required by the latency contract: `latency-round` accepts exactly 500
 unique IDs that are part of the frozen fullval evaluation set, and the same
@@ -39,29 +34,6 @@ directory must be new. The mode creates an ID manifest only and does not start
 measuring.
 EOF
 }
-
-if [[ "${1:-}" == "--prepare-score-ids" ]]; then
-  shift
-  if (( $# != 4 )); then
-    usage
-    exit 2
-  fi
-  COCO_ROOT=$1
-  SAMPLE_SEED=$2
-  SAMPLE_VERSION=$3
-  OUTPUT_DIR=$4
-  REPO_ROOT=${PMDETR_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
-  PYTHON_BIN=${PYTHON_BIN:-python3}
-  SCRIPT="${REPO_ROOT}/scripts/prepare_encoder_score_ids.py"
-  if [[ ! -d "$COCO_ROOT/train2017" || ! -f "$COCO_ROOT/annotations/instances_train2017.json" \
-      || ! -f "$SCRIPT" || -e "$OUTPUT_DIR" ]] || ! command -v "$PYTHON_BIN" >/dev/null 2>&1; then
-    printf 'COCO train2017 data, generator, Python, or a new output directory is required.\n' >&2
-    exit 2
-  fi
-  "$PYTHON_BIN" "$SCRIPT" --coco-root "$COCO_ROOT" --seed "$SAMPLE_SEED" \
-    --version "$SAMPLE_VERSION" --output-dir "$OUTPUT_DIR"
-  exit 0
-fi
 
 if [[ "${1:-}" == "--prepare-latency-ids" ]]; then
   shift
@@ -73,11 +45,11 @@ if [[ "${1:-}" == "--prepare-latency-ids" ]]; then
   SAMPLE_SEED=$2
   SAMPLE_VERSION=$3
   OUTPUT_DIR=$4
-  REPO_ROOT=${PMDETR_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
+  REPO_ROOT=${PMDETR_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}
   PYTHON_BIN=${PYTHON_BIN:-python3}
-  SCRIPT="${REPO_ROOT}/scripts/prepare_encoder_latency_ids.py"
+  SCRIPT="${REPO_ROOT}/archive/encoder/prepare_encoder_latency_ids.py"
   if [[ ! -d "$COCO_ROOT/val2017" || ! -f "$COCO_ROOT/annotations/instances_val2017.json" \
-      || ! -f "$SCRIPT" || -e "$OUTPUT_DIR" ]] || ! command -v "$PYTHON_BIN" >/dev/null 2>&1; then
+      || -e "$OUTPUT_DIR" ]] || ! command -v "$PYTHON_BIN" >/dev/null 2>&1; then
     printf 'COCO val2017 data, generator, Python, or a new output directory is required.\n' >&2
     exit 2
   fi
@@ -97,10 +69,10 @@ if [[ "${1:-}" == "--compare-score-stability" ]]; then
   STUDY_100=$3
   STUDY_200=$4
   STUDY_500=$5
-  REPO_ROOT=${PMDETR_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
+  REPO_ROOT=${PMDETR_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}
   CONDA_BIN=${CONDA_BIN:-/home/ardeon/miniconda3/bin/conda}
   CONDA_ENV=${CONDA_ENV:-rfrdp}
-  SCRIPT="${REPO_ROOT}/scripts/run_encoder_motivation.py"
+  SCRIPT="${REPO_ROOT}/archive/encoder/run_encoder_motivation.py"
   if [[ ! -x "$CONDA_BIN" || ! -f "$SCRIPT" || ! -d "$STUDY_100" || ! -d "$STUDY_200" || ! -d "$STUDY_500" ]]; then
     printf 'Conda, runner, and all three source study directories are required.\n' >&2
     exit 2
@@ -156,13 +128,13 @@ FROZEN_FEATURE_PROTOCOL=$6
 shift 6
 BUDGET_RATIOS=("$@")
 
-REPO_ROOT=${PMDETR_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
+REPO_ROOT=${PMDETR_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}
 CONDA_BIN=${CONDA_BIN:-/home/ardeon/miniconda3/bin/conda}
 CONDA_ENV=${CONDA_ENV:-rfrdp}
 DEVICE=${DEVICE:-cuda}
 SCORE_BATCH_SIZE=${SCORE_BATCH_SIZE:-1}
 RUN_ROOT=${RUN_ROOT:-"${REPO_ROOT}/实验结果/agent_runs/${RUN_ID}"}
-SCRIPT="${REPO_ROOT}/scripts/run_encoder_motivation.py"
+SCRIPT="${REPO_ROOT}/archive/encoder/run_encoder_motivation.py"
 
 for token in dinov2small fullval ap5000 latency500 rtx4090; do
   if [[ "$RUN_ID" != *"$token"* ]]; then

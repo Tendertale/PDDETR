@@ -16,7 +16,9 @@ import argparse
 import contextlib
 import json
 import random
+import re
 import sys
+import tempfile
 from collections import Counter
 from pathlib import Path
 
@@ -325,12 +327,33 @@ def _dynamic_census(qmodel: onnx.ModelProto) -> dict:
     return {g: b for g, b in sorted(census.items())}
 
 
-def _validate_dynamic_quantized(qmodel: onnx.ModelProto, selected_groups) -> dict:
+def _op_expectation(spec: str) -> tuple[str, str, int]:
+    match = re.fullmatch(r"([A-Za-z][A-Za-z0-9_]*)(>=|=)([0-9]+)", spec)
+    if match is None:
+        raise argparse.ArgumentTypeError("expected OP=COUNT or OP>=COUNT")
+    name, comparison, count = match.groups()
+    return name, comparison, int(count)
+
+
+def _validate_dynamic_quantized(qmodel: onnx.ModelProto, selected_groups,
+                                expected_ops=()) -> dict:
     failures = []
-    for n in qmodel.graph.node:
-        if n.op_type in DYNAMIC_QUANTIZED_OPS:
-            if any(s in n.name for s in EXCLUDE_SUBSTRINGS_FULL):
-                failures.append(f"excluded node was dynamically quantized: {n.name}")
+    counts = Counter(node.op_type for node in qmodel.graph.node)
+    for op, comparison, expected in expected_ops:
+        count = counts[op]
+        if (comparison == "=" and count != expected) or (comparison == ">=" and count < expected):
+            failures.append(f"expected {op}{comparison}{expected}, found {count}")
+
+    producers = {out: node for node in qmodel.graph.node for out in node.output}
+    int8_weights = {i.name for i in qmodel.graph.initializer
+                    if i.data_type in (onnx.TensorProto.INT8, onnx.TensorProto.UINT8)}
+    for node in qmodel.graph.node:
+        if not any(part in node.name for part in EXCLUDE_SUBSTRINGS_FULL):
+            continue
+        if (node.op_type in DYNAMIC_QUANTIZED_OPS or node.op_type.startswith("QLinear")
+                or node.op_type in {"QGemm", "QuantizeLinear", "DynamicQuantizeLinear"}
+                or _weight_is_quantized(node, producers, int8_weights)):
+            failures.append(f"sensitive layer was quantized: {node.name}")
     census = _dynamic_census(qmodel)
     for group in selected_groups or ():
         if census.get(group, {}).get("quantized", 0) == 0:
@@ -446,6 +469,9 @@ def main() -> None:
     parser.add_argument("--quantize-attention", action="store_true",
                         help="include fused com.microsoft.Attention nodes "
                              "(QAttention) when --vit-fusion full is enabled")
+    parser.add_argument("--expect-op-count", action="append", type=_op_expectation, default=[],
+                        metavar="OP=COUNT",
+                        help="assert a dynamic INT8 operator count (OP=COUNT or OP>=COUNT, repeatable)")
     parser.add_argument("--act-type", choices=["u8", "s8"], default="u8",
                         help="activation quantization type for static QDQ: "
                              "u8 (QUInt8 asymmetric) or s8 (QInt8 symmetric)")
@@ -473,8 +499,16 @@ def main() -> None:
     op_types = (["MatMul", "Gemm"] if args.variant == "int8_encoder"
                 else ["MatMul", "Gemm", "Conv"])
 
+    if args.expect_op_count and args.variant != "int8_dynamic":
+        parser.error("--expect-op-count requires --variant int8_dynamic")
     if args.check is not None:
-        census = _quant_census(onnx.load(str(args.check)), op_types)
+        checked = onnx.load(str(args.check))
+        if args.variant == "int8_dynamic":
+            onnx.checker.check_model(checked)
+            census = _validate_dynamic_quantized(checked, (), args.expect_op_count)
+            print(json.dumps(census, indent=2))
+            return
+        census = _quant_census(checked, op_types)
         print(json.dumps(
             {g: {"quantized": b["quantized"], "fp32": b["fp32"]}
              for g, b in sorted(census.items())}, indent=2))
@@ -535,42 +569,45 @@ def main() -> None:
               f"per_channel={per_channel} op_types={dynamic_op_types} "
               f"include={len(nodes_to_quantize)} exclude={len(excluded)}",
               flush=True)
-        if args.vit_fusion == "none":
-            quantize_dynamic(
-                str(args.onnx),
-                str(args.out),
-                weight_type=QuantType.QInt8,
-                per_channel=per_channel,
-                reduce_range=False,
-                op_types_to_quantize=dynamic_op_types,
-                nodes_to_quantize=nodes_to_quantize,
-            )
-        else:
-            from onnxruntime.quantization.onnx_quantizer import ONNXQuantizer
-
-            with _in_memory_quantizer_shape_infer():
-                quantizer = ONNXQuantizer(
-                    model=onnx.ModelProto.FromString(work_model.SerializeToString()),
+        with tempfile.TemporaryDirectory(prefix=".int8-quant-", dir=args.out.parent) as staging:
+            candidate = Path(staging) / args.out.name
+            if args.vit_fusion == "none":
+                quantize_dynamic(
+                    str(args.onnx),
+                    str(candidate),
+                    weight_type=QuantType.QInt8,
                     per_channel=per_channel,
                     reduce_range=False,
-                    mode=QuantizationMode.IntegerOps,
-                    static=False,
-                    weight_qType=QuantType.QInt8,
-                    activation_qType=QuantType.QUInt8,
-                    tensors_range=None,
-                    nodes_to_quantize=nodes_to_quantize,
-                    nodes_to_exclude=[],
                     op_types_to_quantize=dynamic_op_types,
-                    extra_options={},
+                    nodes_to_quantize=nodes_to_quantize,
                 )
-                quantizer.quantize_model()
-                onnx.save(quantizer.model.model, str(args.out))
+            else:
+                from onnxruntime.quantization.onnx_quantizer import ONNXQuantizer
 
-        qmodel = onnx.load(str(args.out))
-        onnx.checker.check_model(qmodel)
-        validation = _validate_dynamic_quantized(
-            qmodel, groups or ["encoder", "decoder"]
-        )
+                with _in_memory_quantizer_shape_infer():
+                    quantizer = ONNXQuantizer(
+                        model=onnx.ModelProto.FromString(work_model.SerializeToString()),
+                        per_channel=per_channel,
+                        reduce_range=False,
+                        mode=QuantizationMode.IntegerOps,
+                        static=False,
+                        weight_qType=QuantType.QInt8,
+                        activation_qType=QuantType.QUInt8,
+                        tensors_range=None,
+                        nodes_to_quantize=nodes_to_quantize,
+                        nodes_to_exclude=[],
+                        op_types_to_quantize=dynamic_op_types,
+                        extra_options={},
+                    )
+                    quantizer.quantize_model()
+                    onnx.save(quantizer.model.model, str(candidate))
+
+            qmodel = onnx.load(str(candidate))
+            onnx.checker.check_model(qmodel)
+            validation = _validate_dynamic_quantized(
+                qmodel, groups or ["encoder", "decoder"], args.expect_op_count
+            )
+            candidate.replace(args.out)
         print(f"[quant] dynamic validation census: {json.dumps(validation)}", flush=True)
         histogram = Counter(n.op_type for n in qmodel.graph.node)
         meta = {
@@ -598,6 +635,8 @@ def main() -> None:
             "excluded_count": len(excluded),
             "included_count": len(nodes_to_quantize),
             "quant_census": validation,
+            "operator_assertions": [f"{op}{comparison}{count}" for op, comparison, count in args.expect_op_count],
+            "sensitive_quantized_nodes": 0,
             "op_histogram": dict(histogram),
             **_size_meta(args.onnx, args.out),
         }

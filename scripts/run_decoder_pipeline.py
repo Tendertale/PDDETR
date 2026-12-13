@@ -143,7 +143,7 @@ class DecoderPipeline:
         derived_path = self.configs / "encoder_pipeline_derived.json"
         if not self.dry_run:
             _write(derived_path, derived)
-        argv = [sys.executable, str(SCRIPTS / "run_encoder_pipeline.py"), "--config", str(derived_path)]
+        argv = [sys.executable, str(SCRIPTS / "run_encoder.py"), "pipeline", "--config", str(derived_path)]
         if enc.get("smoke"):
             argv.append("--smoke")
         self._run(argv, "encoder_pipeline")

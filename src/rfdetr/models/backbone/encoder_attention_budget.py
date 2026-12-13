@@ -221,14 +221,13 @@ def allocate_attention_budget(
     options = []
     for block in range(layers):
         block_options = []
+        qk_delta = {w: lut.delta(block, "qk", w, original_width) for w in widths}
+        v_delta = {w: lut.delta(block, "v", w, original_width) for w in widths}
         for wq in widths:
-            for wv in widths:
-                if couple_qk_v and wq != wv:
-                    continue
+            for wv in ((wq,) if couple_qk_v else widths):
                 groups_q = (original_width - wq) // step
                 groups_v = (original_width - wv) // step
-                gain = (-lut.delta(block, "qk", wq, original_width)
-                        - lut.delta(block, "v", wv, original_width))
+                gain = -qk_delta[wq] - v_delta[wv]
                 sens = float(sens_qk[block][wq]) + float(sens_v[block][wv])
                 if mode == "sensitivity_only":
                     value = sens_bonus * (groups_q + groups_v) - sens

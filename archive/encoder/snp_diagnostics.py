@@ -27,7 +27,10 @@ def read_ids(path):
 
 
 def load_inputs(cli, count=None):
-    scripts = cli.repo / "scripts"
+    scripts = cli.repo / "archive" / "encoder"
+    if not (scripts / "run_encoder_motivation.py").is_file():
+        scripts = cli.repo / "scripts"
+    sys.path.insert(0, str(scripts.resolve()))
     rem = load_module("rem_snp_diagnostic", scripts / "run_encoder_motivation.py")
     probe = load_module("probe_snp_diagnostic", scripts / "run_encoder_pruning_probe.py")
     device = torch.device(cli.device)
