@@ -81,7 +81,7 @@ from rfdetr.models.backbone.encoder_scores import (
     snp_value_scores,
     taylor_attention_unit_scores,
 )
-from rfdetr.models.detector_loading import pruning_model_family
+from rfdetr.models.detector_loading import pruning_model_family, source_detector_config
 from rfdetr.util.encoder_experiments import write_json
 
 
@@ -105,6 +105,8 @@ def load_stage1_start(config: Mapping[str, Any], device: torch.device):
         cap = float(config["budget"]["param_reduction_cap"])
         payload = {
             "stage": "source_direct",
+            "source_checkpoint_path": str(Path(config["model_checkpoint"]).resolve()),
+            "source_model_config": source_detector_config(config, device),
             "dense_plan": {str(i): {"mlp": list(range(int(l.mlp.fc1.out_features)))}
                            for i, l in enumerate(backbone.encoder.layer)},
             "B_remaining": int(p0 * cap),
@@ -435,6 +437,7 @@ def prune_stage1(config: Mapping[str, Any]) -> Path:
         "stage": "stage1_masked",
         "source_model_family": pruning_model_family(config),
         "source_checkpoint_path": str(Path(config["model_checkpoint"]).resolve()),
+        "source_model_config": source_detector_config(config, device),
         "target_resolution": int(config["model"]["resolution"]),
         "stop_state": stop_state,
         "optimizer_steps": steps,
